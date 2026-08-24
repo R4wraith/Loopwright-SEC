@@ -48,7 +48,9 @@ claude          # Shift+Tab to "auto" for hands-off runs
 Already have an `idea.md`, or just want to describe the project? `/loopwright:new` runs its own
 shorter interview and scaffolds directly. To bring an existing harness up to the current
 version, run `/loopwright:upgrade` — it refreshes mechanism files by `Harness-Version` stamp and
-never touches your journal, ledger, task/handoff state, or tailored `CLAUDE.md`.
+never touches your journal, ledger, task/handoff state, or tailored `CLAUDE.md` (it only prints
+an advisory diff for you to hand-merge). Only `scripts/new-harness.sh --force` replaces `CLAUDE.md` —
+and it moves the old one into a timestamped backup first.
 
 ## What it generates
 
@@ -118,8 +120,9 @@ Re-checked against this exact tree on 2026-08-24:
   → 386 tests, 0 failures (Node 22).
 - `scripts/new-harness.sh` tested against a temp project: fresh copy; default refuses a
   non-empty `.claude/`; `--backup` moves it aside; `--force` backs up, copies fresh (stale files
-  from the old version verified gone), and restores `ledger/` + the journal files (verified
-  preserved). Exact semantics in the script header.
+  from the old version verified gone), and restores `ledger/` + the unstamped top-level `.md`
+  journal/state files (verified preserved; derived, not a hard-coded list). Exact semantics in
+  the script header.
 
 Not verified: a marketplace install was not exercised end-to-end for this release; runtime
 model-tier routing is declared per agent but not independently observed; the harness travels to

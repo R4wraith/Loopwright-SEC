@@ -40,7 +40,7 @@ proposed, or written** — a fresh skeleton copy is never the right answer for i
 ## Steps
 
 1. **Read the target's stamp.** Extract the `Harness-Version:` line from
-   `<target>/.claude/CLAUDE.md` (the SP1 drift anchor). If the file or the line is missing, tell
+   `<target>/.claude/CLAUDE.md` (the version stamp). If the file or the line is missing, tell
    the user this doesn't look like a Loopwright-scaffolded `.claude/` and stop.
 2. **Read the plugin's current stamp.** Extract the same line from
    `${CLAUDE_PLUGIN_ROOT}/assets/skeleton/dot-claude/CLAUDE.md` — what a fresh `/loopwright:new`

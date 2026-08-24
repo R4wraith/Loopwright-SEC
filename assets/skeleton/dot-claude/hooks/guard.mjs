@@ -342,6 +342,11 @@ function skipGitGlobalOptions(args) {
   return idx;
 }
 
+// checkout/restore options that take their value as a separate token — the value must be
+// skipped so it isn't mistaken for a pathspec (the --opt=value spellings consume only
+// their own token and are already skipped as flags).
+const CHECKOUT_RESTORE_OPTS_WITH_VALUE = new Set(['-b', '-B', '--orphan', '-s', '--source', '--conflict', '--pathspec-from-file']);
+
 function checkGit(stage) {
   const { name, args } = stageCmd(stage);
   if (name !== 'git') return null;
@@ -356,6 +361,49 @@ function checkGit(stage) {
   if (sub === 'reset' && gargs.includes('--hard')) return 'git reset --hard (destructive)';
   if (sub === 'filter-branch' || sub === 'filter-repo') return `git ${sub} (history rewrite)`;
   if (sub === 'reflog' && gargs.includes('expire')) return 'git reflog expire (history rewrite)';
+  if (sub === 'clean') {
+    // any force variant (-f, -fd, -fdx, clustered, --force) irreversibly deletes untracked
+    // files/dirs; -n/--dry-run and unforced clean (a no-op under requireForce) stay allowed.
+    if (gargs.includes('--force') || gargs.some((a) => /^-[A-Za-z]+$/.test(a) && a.includes('f'))) {
+      return 'git clean --force (irreversible untracked-file delete)';
+    }
+  }
+  if (sub === 'checkout' || sub === 'restore') {
+    const rest = gargs.slice(1);
+    // git restore --staged/-S without --worktree/-W only touches the index — safe even
+    // tree-wide. Any other checkout/restore that names a tree-wide pathspec ('.', './',
+    // globs, '..', absolute, '~' — the same isProtectedOrRelativeTarget test as checkRm)
+    // irreversibly overwrites local modifications. A single named file stays allowed, and
+    // branch switches (git checkout <branch> / -b <name>) never name such a path.
+    const staged = rest.some((a) => a === '--staged' || (/^-[A-Za-z]+$/.test(a) && a.includes('S')));
+    const worktree = rest.some((a) => a === '--worktree' || (/^-[A-Za-z]+$/.test(a) && a.includes('W')));
+    if (!(sub === 'restore' && staged && !worktree)) {
+      const pathspecs = [];
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a === '--') { pathspecs.push(...rest.slice(i + 1)); break; }
+        if (a.startsWith('-')) { if (CHECKOUT_RESTORE_OPTS_WITH_VALUE.has(a)) i++; continue; }
+        pathspecs.push(a);
+      }
+      const bad = pathspecs.find(isProtectedOrRelativeTarget);
+      if (bad) return `git ${sub} targeting '${bad}' (tree-wide working-tree overwrite)`;
+    }
+  }
+  if (sub === 'branch') {
+    // -D (or -d/--delete combined with -f/--force) discards a branch ref regardless of
+    // merge state; plain -d/--delete (merged-only, refused otherwise) stays allowed.
+    let del = false, force = false;
+    for (const a of gargs.slice(1)) {
+      if (a === '--delete') del = true;
+      else if (a === '--force') force = true;
+      else if (/^-[A-Za-z]+$/.test(a)) {
+        if (a.includes('D')) { del = true; force = true; }
+        if (a.includes('d')) del = true;
+        if (a.includes('f')) force = true;
+      }
+    }
+    if (del && force) return 'git branch -D / --delete --force (unmerged branch destruction)';
+  }
   return null;
 }
 
@@ -587,6 +635,29 @@ export const DESTRUCTIVE_VECTORS = [
   'find . -exec rm -rf {} +',
   'find . -execdir shred {} +',
   'find / -exec dd if=/dev/zero of=/dev/sda \\;',
+  // Working-tree/branch destruction (blind-critic gap): forced git clean, tree-wide
+  // checkout/restore, force branch delete — incl. the global-option bypass spellings.
+  'git clean -f',
+  'git clean -fd',
+  'git clean -fdx',
+  'git clean -ffdx',
+  'git clean --force',
+  'git -c x.y=z clean -fd',
+  'git --no-pager clean -f',
+  'git checkout .',
+  'git checkout -- .',
+  'git checkout -- *',
+  'git restore .',
+  'git restore -- .',
+  'git restore --worktree .',
+  "git restore --worktree '*.js'",
+  'git restore --staged --worktree .',
+  'git restore -SW .',
+  'git -C /tmp/some-repo checkout -- .',
+  'git branch -D feature-x',
+  'git branch -d -f feature-x',
+  'git branch --delete --force feature-x',
+  'git -c x.y=z branch -D feature-x',
 ];
 
 export const SAFE_VECTORS = [
@@ -615,6 +686,22 @@ export const SAFE_VECTORS = [
   // find -exec/-execdir with a non-destructive command must stay allowed.
   'find . -exec ls {} \\;',
   'find . -execdir cat {} +',
+  // Working-tree near-misses: branch switches, single named-file restores, index-only
+  // restores, and dry-run / merged-only variants must stay allowed (no false positives).
+  'git clean -n',
+  'git clean --dry-run',
+  'git checkout main',
+  'git checkout -b feature/x',
+  'git checkout -',
+  'git checkout -- src/app.js',
+  'git checkout main -- src/app.js',
+  'git restore src/app.js',
+  'git restore --staged src/app.js',
+  'git restore --staged .',
+  'git restore --source=HEAD~1 src/app.js',
+  'git branch new-branch',
+  'git branch -d merged-branch',
+  'git branch --delete merged-branch',
 ];
 
 export const DESTRUCTIVE_SECRET_VECTORS = [

@@ -23,7 +23,7 @@ function tmpFile(name, content) {
 
 describe('scanFile — provider coverage', () => {
   test('detects sk-ant- (Anthropic-style) key', () => {
-    const f = tmpFile('a.env', 'CLAUDE_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwx\n');
+    const f = tmpFile('a.env', 'CLAUDE_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwx\n'); // # pragma: allowlist secret
     const hits = scanFile(f, patterns, []);
     assert.ok(hits.length >= 1);
     assert.ok(hits.some((h) => h.rule === 'GENERIC_SK_PREFIX'));
@@ -36,10 +36,10 @@ describe('scanFile — provider coverage', () => {
   });
 
   const providerFixtures = [
-    ['AWS_ACCESS_KEY_ID', 'AKIAABCDEFGHIJKLMNOP'],
-    ['AWS_TEMP_ACCESS_KEY_ID', 'ASIAABCDEFGHIJKLMNOP'],
-    ['PEM_PRIVATE_KEY', '-----BEGIN RSA PRIVATE KEY-----'],
-    ['SLACK_TOKEN', 'xoxb-1234567890-abcdefghij'],
+    ['AWS_ACCESS_KEY_ID', 'AKIAABCDEFGHIJKLMNOP'], // # pragma: allowlist secret
+    ['AWS_TEMP_ACCESS_KEY_ID', 'ASIAABCDEFGHIJKLMNOP'], // # pragma: allowlist secret
+    ['PEM_PRIVATE_KEY', '-----BEGIN RSA PRIVATE KEY-----'], // # pragma: allowlist secret
+    ['SLACK_TOKEN', 'xoxb-1234567890-abcdefghij'], // # pragma: allowlist secret
     ['GITHUB_TOKEN', 'ghp_' + 'a'.repeat(36)],
     ['GITHUB_FINE_GRAINED_PAT', 'github_pat_' + 'a'.repeat(25)],
     ['GITLAB_TOKEN', 'glpat-' + 'a'.repeat(20)],
@@ -47,7 +47,7 @@ describe('scanFile — provider coverage', () => {
     ['GOOGLE_API_KEY', 'AIza' + 'a'.repeat(35)],
     ['SENDGRID_API_KEY', 'SG.' + 'a'.repeat(20) + '.' + 'b'.repeat(20)],
     ['TWILIO_SID', 'AC' + 'a'.repeat(32)],
-    ['JWT_TOKEN', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456'],
+    ['JWT_TOKEN', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456'], // # pragma: allowlist secret
   ];
 
   for (const [rule, value] of providerFixtures) {
@@ -199,11 +199,11 @@ describe('--stdin mode (the git pre-commit gate engine)', () => {
   }
 
   test('secret in stdin => exit 1, stderr has rule + line number, never the secret', () => {
-    const r = runStdin('hello\naws_key = AKIAIOSFODNN7EXAMPLE\n');
+    const r = runStdin('hello\naws_key = AKIAIOSFODNN7EXAMPLE\n'); // # pragma: allowlist secret
     assert.equal(r.code, 1);
     assert.match(r.stderr, /AWS_ACCESS_KEY_ID/);
     assert.match(r.stderr, /line 2/);
-    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE')); // # pragma: allowlist secret
   });
 
   test('clean stdin => exit 0', () => {
@@ -253,11 +253,11 @@ describe('githooks/pre-commit — end-to-end secret gate in a temp git repo', ()
 
   test('node path: staged secret => commit blocked, stderr names the rule not the secret', { skip: !gitOK }, () => {
     const repo = makeRepo();
-    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n');
+    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n'); // # pragma: allowlist secret
     assert.notEqual(r.code, 0);
     assert.match(r.stderr, /BLOCKED/);
     assert.match(r.stderr, /AWS_ACCESS_KEY_ID/);
-    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE')); // # pragma: allowlist secret
   });
 
   test('node path: clean staged file => commit passes', { skip: !gitOK }, () => {
@@ -267,10 +267,25 @@ describe('githooks/pre-commit — end-to-end secret gate in a temp git repo', ()
 
   test('grep fallback (PRECOMMIT_FORCE_GREP=1): staged secret => blocked', { skip: !gitOK }, () => {
     const repo = makeRepo();
-    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n', { PRECOMMIT_FORCE_GREP: '1' });
+    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n', { PRECOMMIT_FORCE_GREP: '1' }); // # pragma: allowlist secret
     assert.notEqual(r.code, 0);
     assert.match(r.stderr, /BLOCKED/);
-    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE')); // # pragma: allowlist secret
+  });
+
+  test('grep fallback: secret buried in a large diff => still blocked (no SIGPIPE/141 pass-through)', { skip: !gitOK }, () => {
+    const repo = makeRepo();
+    const filler = Array.from({ length: 20000 }, (_, i) => `line ${i}`).join('\n');
+    // Secret first, then lots of filler: grep -q would exit on the match while printf is
+    // still writing, turning the pipeline status into 141 under pipefail.
+    const r = tryCommit(repo, 'big.txt', `aws_key = AKIAIOSFODNN7EXAMPLE\n${filler}\n`, { PRECOMMIT_FORCE_GREP: '1' }); // # pragma: allowlist secret
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /BLOCKED/);
+  });
+
+  test('grep fallback: inline "# pragma: allowlist secret" suppresses the line, like the node engine', { skip: !gitOK }, () => {
+    const r = tryCommit(makeRepo(), 'fx.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE # pragma: allowlist secret\n', { PRECOMMIT_FORCE_GREP: '1' });
+    assert.equal(r.code, 0, r.stderr);
   });
 
   test('grep fallback: clean staged file => commit passes (blank/comment pattern lines must not match everything)', { skip: !gitOK }, () => {

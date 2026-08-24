@@ -199,7 +199,7 @@ test('v2 STRING token in a v2-flat loop.json: normalized at migration, still con
       // no `schema` field ⇒ migrateV2State runs; the string token becomes the object
       iteration: 1, started_at: now - 10, heartbeat_at: now - 10,
       milestone_gate: 'pending-approval', milestone_ticked_count: 0,
-      approval_token: 'approved-1234',
+      approval_token: 'approved-1234', // # pragma: allowlist secret
       budget: { max_iterations: 40, max_wall_clock_sec: 21600, idle_gap_cap_sec: 600 },
     };
     const { status, stdout, stderr, finalState } = runHook(dir, { loopJson: v2, stateMd: TICKED_MD });

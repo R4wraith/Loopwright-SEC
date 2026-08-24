@@ -21,8 +21,13 @@ else
   cs="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 !~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
   ci="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 ~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
   hit=0
-  [ -n "$cs" ] && printf '%s\n' "$added" | grep -Eq -f <(printf '%s\n' "$cs") && hit=1
-  [ -n "$ci" ] && printf '%s\n' "$added" | grep -Eqi -f <(printf '%s\n' "$ci") && hit=1
+  # Lines carrying the inline "# pragma: allowlist secret" marker are suppressed, same as
+  # the node engine. No -q: grep -q exits on the first match, printf then dies of SIGPIPE
+  # and under pipefail the pipeline status becomes 141 (so "&& hit=1" never ran on large
+  # diffs). Reading all input and discarding stdout keeps the status a plain 0/1.
+  scan="$(printf '%s\n' "$added" | grep -Eiv '#[[:space:]]*pragma:[[:space:]]*allowlist secret')"
+  [ -n "$cs" ] && printf '%s\n' "$scan" | grep -E -f <(printf '%s\n' "$cs") >/dev/null && hit=1
+  [ -n "$ci" ] && printf '%s\n' "$scan" | grep -Ei -f <(printf '%s\n' "$ci") >/dev/null && hit=1
   if [ "$hit" -eq 1 ]; then
     echo "pre-commit BLOCKED: possible secret in staged changes (grep fallback; install node for rule names)." >&2
     exit 1

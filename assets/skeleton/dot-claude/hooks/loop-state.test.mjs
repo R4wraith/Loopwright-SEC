@@ -308,7 +308,7 @@ test('makeApprovalToken builds the §4.4 object: value, operator, granted_at, ex
   assert.equal(tok.operator, 'ofek');
   assert.equal(tok.granted_at, '1970-01-01T00:16:40Z');
   assert.equal(tok.expires_at, '1970-01-04T00:16:40Z');
-  assert.equal(makeApprovalToken({ explicitToken: 'human-ok' }, 1000).value, 'human-ok');
+  assert.equal(makeApprovalToken({ explicitToken: 'human-ok' }, 1000).value, 'human-ok'); // # pragma: allowlist secret
   assert.equal(makeApprovalToken({ operator: 'auto', ttlHours: 0 }, 1000).expires_at, null, 'ttl 0 ⇒ no expiry');
 });
 
@@ -411,7 +411,7 @@ test('a v2 flat loop.json (no schema field) migrates in-memory: position preserv
       last_commit_sha: 'abc',
       milestone_gate: 'pending-approval',
       milestone_ticked_count: 2,
-      approval_token: 'self:why',
+      approval_token: 'self:why', // # pragma: allowlist secret
       budget: { max_iterations: 10, max_wall_clock_sec: 111, milestone_iter_soft: 12, idle_gap_cap_sec: 60 },
       active_seconds: 50,
       verified_tree_sha: 'tree1',

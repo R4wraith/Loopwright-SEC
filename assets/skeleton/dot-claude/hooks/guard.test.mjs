@@ -175,6 +175,73 @@ describe('isDestructive — git global-option bypass (F1.5-followup)', () => {
   }
 });
 
+describe('isDestructive — git working-tree / branch destruction (blind-critic gap)', () => {
+  const denyVectors = [
+    // git clean: every force spelling, clustered or long, incl. bypass routes.
+    'git clean -f',
+    'git clean -fd',
+    'git clean -fdx',
+    'git clean -ffdx',
+    'git clean -f -d',
+    'git clean --force',
+    'git -c core.pager=cat clean -fd', // global-option bypass
+    'git --no-pager clean -f',
+    'sudo git clean -fd', // wrapper bypass
+    'echo ok && git clean -fd', // later pipeline stage still checked
+    // tree-wide checkout/restore: '.', './', '--' forms, globs (quoted or not).
+    'git checkout .',
+    'git checkout ./',
+    'git checkout -- .',
+    'git checkout -- *',
+    "git checkout -- '*.ts'",
+    'git restore .',
+    'git restore -- .',
+    'git restore --worktree .',
+    "git restore --worktree '*.js'",
+    'git restore --staged --worktree .', // -W puts the worktree back in play
+    'git restore -SW .',
+    'git restore -s HEAD~1 .', // --source value must not mask the "." pathspec
+    'git -C /tmp/some-repo checkout -- .', // global-option bypass
+    // force branch delete in all spellings.
+    'git branch -D feature-x',
+    'git branch -Df feature-x',
+    'git branch -d -f feature-x',
+    'git branch --delete --force feature-x',
+    'git branch --force --delete feature-x',
+    'git -c x.y=z branch -D feature-x', // global-option bypass
+  ];
+  for (const cmd of denyVectors) {
+    test(`denies: ${cmd}`, () => {
+      assert.equal(isDestructive(cmd).denied, true, `expected deny for: ${cmd}`);
+    });
+  }
+
+  const allowVectors = [
+    'git clean -n',
+    'git clean --dry-run',
+    'git checkout main',
+    'git checkout feature/topic-branch',
+    'git checkout -b feature/x',
+    'git checkout -',
+    'git checkout -- src/app.js', // single named file — allowed by design
+    'git checkout main -- src/app.js',
+    'git restore src/app.js',
+    'git restore --staged src/app.js',
+    'git restore --staged .', // index-only — the worktree is untouched
+    'git restore --source=HEAD~1 src/app.js',
+    'git branch new-branch',
+    'git branch -d merged-branch', // merged-only delete (git refuses otherwise)
+    'git branch --delete merged-branch',
+    'git branch -f topic HEAD~3', // force-move, not a delete
+    'git branch -m old new',
+  ];
+  for (const cmd of allowVectors) {
+    test(`allows benign near-miss: ${cmd}`, () => {
+      assert.equal(isDestructive(cmd).denied, false, `expected allow for: ${cmd}`);
+    });
+  }
+});
+
 describe('isDestructive — find -exec/-execdir/-ok/-okdir destructive payload (F1.5-followup)', () => {
   const denyVectors = [
     'find . -exec rm -rf {} \\;',
@@ -289,7 +356,7 @@ describe('parsePatterns / loadPatterns', () => {
 
   test('sk- prefix matches sk-ant- (F21 fix)', () => {
     const skPattern = patterns.find((p) => p.name === 'GENERIC_SK_PREFIX');
-    assert.ok(skPattern.regex.test('sk-ant-api03-abcdefghijklmnopqrst'));
+    assert.ok(skPattern.regex.test('sk-ant-api03-abcdefghijklmnopqrst')); // # pragma: allowlist secret
   });
 });
 
