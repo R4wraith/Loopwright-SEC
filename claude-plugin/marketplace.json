@@ -1,0 +1,15 @@
+{
+  "name": "loopwright-marketplace",
+  "owner": {
+    "name": "Ofek Moalem"
+  },
+  "description": "Self-hosted marketplace for the Loopwright plugin (personal/team distribution — sandbox to marketplace path).",
+  "plugins": [
+    {
+      "name": "loopwright",
+      "source": ".",
+      "description": "Scaffold a drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state.",
+      "version": "2.0.0"
+    }
+  ]
+}
