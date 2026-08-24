@@ -3,7 +3,7 @@ description: Set up and start the autonomous build in one go — first-time setu
 allowed-tools: Read, Edit, Bash(git init:*), Bash(git config:*), Bash(chmod:*), Bash(node:*)
 ---
 First-time setup (idempotent — safe to re-run):
-1. If this isn't a git repo yet, run `git init` (recommended). Then wire the optional git-layer safety hooks: `git config core.hooksPath .claude/githooks` and `chmod +x .claude/githooks/* .claude/hooks/*.sh .claude/scripts/*.sh` (harmless if some globs match nothing). The Claude Code hooks in `.claude/settings.json` are already active regardless.
+1. If this isn't a git repo yet, run `git init` (recommended). Then wire the optional git-layer safety hooks: `git config core.hooksPath .claude/githooks` and `chmod +x .claude/githooks/* .claude/scripts/*.sh` (harmless if some globs match nothing). The Claude Code hooks in `.claude/settings.json` are already active regardless.
 2. **Guard self-test (deterministic safety layer).** Run `node .claude/hooks/guard.mjs --selftest`.
    - **If it exits 0 (all vectors pass):** the deterministic guard is active. You may state that a best-effort deterministic guard is protecting Bash calls in this session — but always phrase it as a **best-effort backstop, not a sandbox**. Never claim it's a "physical wall," a sandbox, or that it "fires in every mode."
    - **If it exits non-zero, or `node` is not on PATH / fails to launch:** print this exact downgrade banner and do not claim more protection than is actually active:

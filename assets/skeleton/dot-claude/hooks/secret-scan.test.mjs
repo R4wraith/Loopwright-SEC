@@ -188,6 +188,105 @@ describe('process-level: end-to-end secret-scan.mjs hook', () => {
   });
 });
 
+describe('--stdin mode (the git pre-commit gate engine)', () => {
+  function runStdin(input) {
+    try {
+      execFileSync(process.execPath, [SCAN_PATH, '--stdin'], { input, stdio: ['pipe', 'pipe', 'pipe'] });
+      return { code: 0, stderr: '' };
+    } catch (e) {
+      return { code: e.status, stderr: e.stderr ? e.stderr.toString() : '' };
+    }
+  }
+
+  test('secret in stdin => exit 1, stderr has rule + line number, never the secret', () => {
+    const r = runStdin('hello\naws_key = AKIAIOSFODNN7EXAMPLE\n');
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /AWS_ACCESS_KEY_ID/);
+    assert.match(r.stderr, /line 2/);
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+  });
+
+  test('clean stdin => exit 0', () => {
+    assert.equal(runStdin('just code\nno secrets here\n').code, 0);
+  });
+
+  test('inline pragma suppresses a stdin line', () => {
+    assert.equal(runStdin('API_KEY=plainunquotedvalue123 # pragma: allowlist secret\n').code, 0);
+  });
+});
+
+describe('githooks/pre-commit — end-to-end secret gate in a temp git repo', () => {
+  const PRE_COMMIT = path.join(HERE, '..', 'githooks', 'pre-commit');
+  const gitOK = (() => {
+    try { execFileSync('git', ['--version'], { stdio: 'pipe' }); return true; } catch { return false; }
+  })();
+
+  function makeRepo() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp15-precommit-'));
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: dir };
+    const git = (args, extraEnv = {}) =>
+      execFileSync('git', args, { cwd: dir, stdio: 'pipe', env: { ...env, ...extraEnv } });
+    git(['init', '-q']);
+    git(['config', 'user.email', 't@example.com']);
+    git(['config', 'user.name', 't']);
+    fs.mkdirSync(path.join(dir, '.claude', 'hooks'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.claude', 'githooks'), { recursive: true });
+    for (const f of ['secret-scan.mjs', 'guard.mjs', 'secret-patterns.txt'])
+      fs.copyFileSync(path.join(HERE, f), path.join(dir, '.claude', 'hooks', f));
+    const hookDest = path.join(dir, '.claude', 'githooks', 'pre-commit');
+    fs.copyFileSync(PRE_COMMIT, hookDest);
+    fs.chmodSync(hookDest, 0o755);
+    git(['config', 'core.hooksPath', '.claude/githooks']);
+    return { dir, git };
+  }
+
+  function tryCommit({ dir, git }, name, content, extraEnv = {}) {
+    fs.writeFileSync(path.join(dir, name), content);
+    git(['add', name]);
+    try {
+      git(['commit', '-q', '-m', 'x'], extraEnv);
+      return { code: 0, stderr: '' };
+    } catch (e) {
+      return { code: e.status, stderr: e.stderr ? e.stderr.toString() : '' };
+    }
+  }
+
+  test('node path: staged secret => commit blocked, stderr names the rule not the secret', { skip: !gitOK }, () => {
+    const repo = makeRepo();
+    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n');
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /BLOCKED/);
+    assert.match(r.stderr, /AWS_ACCESS_KEY_ID/);
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+  });
+
+  test('node path: clean staged file => commit passes', { skip: !gitOK }, () => {
+    const r = tryCommit(makeRepo(), 'clean.txt', 'nothing to see\n');
+    assert.equal(r.code, 0, r.stderr);
+  });
+
+  test('grep fallback (PRECOMMIT_FORCE_GREP=1): staged secret => blocked', { skip: !gitOK }, () => {
+    const repo = makeRepo();
+    const r = tryCommit(repo, 'leak.txt', 'aws_key = AKIAIOSFODNN7EXAMPLE\n', { PRECOMMIT_FORCE_GREP: '1' });
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /BLOCKED/);
+    assert.ok(!r.stderr.includes('AKIAIOSFODNN7EXAMPLE'));
+  });
+
+  test('grep fallback: clean staged file => commit passes (blank/comment pattern lines must not match everything)', { skip: !gitOK }, () => {
+    const r = tryCommit(makeRepo(), 'clean.txt', 'nothing to see\n', { PRECOMMIT_FORCE_GREP: '1' });
+    assert.equal(r.code, 0, r.stderr);
+  });
+
+  test('missing secret-patterns.txt => commit blocked (fail-closed)', { skip: !gitOK }, () => {
+    const repo = makeRepo();
+    fs.rmSync(path.join(repo.dir, '.claude', 'hooks', 'secret-patterns.txt'));
+    const r = tryCommit(repo, 'clean.txt', 'nothing to see\n');
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /secret-patterns\.txt missing/);
+  });
+});
+
 describe('isMain win32 casing (v2 defect pin) — case-mangled invocation still runs main()', () => {
   // Same v2 defect as guard.mjs: a strict `===` isMain compare silently no-ops the hook
   // when the invoking path's casing differs from import.meta.url's — the scan never runs

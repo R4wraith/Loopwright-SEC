@@ -164,18 +164,18 @@ test('replay §2.3: gate/approval/watermark/open-shift derivation', () => {
     ev('2026-07-04T09:00:00Z', 'iteration', { n: 1, active_seconds: 100 }),
     ev('2026-07-04T09:10:00Z', 'iteration', { n: 2, active_seconds: 250 }),
     ev('2026-07-04T09:20:00Z', 'milestone_gate_pending', { count: 1 }),
-    ev('2026-07-04T09:30:00Z', 'approval_granted', { kind: 'human', operator: 'ofek', token: 'ok-1', granted_at: '2026-07-04T09:30:00Z', expires_at: '2026-07-07T09:30:00Z' }),
+    ev('2026-07-04T09:30:00Z', 'approval_granted', { operator: 'ofek', token: 'ok-1', granted_at: '2026-07-04T09:30:00Z', expires_at: '2026-07-07T09:30:00Z' }),
   ];
   const pending = replay(base);
   assert.equal(pending.run_id, 'r-x');
   assert.equal(pending.gate, 'pending-approval', 'gate armed with no later consume');
-  assert.deepEqual(pending.approval_token, { value: 'ok-1', class: 'human', operator: 'ofek', granted_at: '2026-07-04T09:30:00Z', expires_at: '2026-07-07T09:30:00Z' });
+  assert.deepEqual(pending.approval_token, { value: 'ok-1', operator: 'ofek', granted_at: '2026-07-04T09:30:00Z', expires_at: '2026-07-07T09:30:00Z' });
   assert.equal(pending.open_shift.id, 's-001');
   assert.equal(pending.open_shift.iteration, 2, 'max n of the shift iteration events');
   assert.equal(pending.open_shift.active_seconds, 250, 'last active_seconds');
   assert.equal(pending.run_totals.shifts, 0, 'replay run_totals count CLOSED shifts only');
 
-  const consumed = replay([...base, ev('2026-07-04T09:40:00Z', 'approval_consumed', { kind: 'human', operator: 'ofek', milestone_count: 1 })]);
+  const consumed = replay([...base, ev('2026-07-04T09:40:00Z', 'approval_consumed', { operator: 'ofek', milestone_count: 1 })]);
   assert.equal(consumed.gate, 'clear');
   assert.equal(consumed.approval_token, null);
   assert.equal(consumed.milestone_ticked_count, 1, 'watermark = last approval_consumed.milestone_count');

@@ -11,6 +11,10 @@
 // The primary fail-closed enforcement for secret *writes via Bash redirection* is
 // guard.mjs's PreToolUse check; this hook is the after-the-fact net for Edit/Write/
 // MultiEdit, which guard.mjs cannot see.
+//
+// `--stdin` mode (used by githooks/pre-commit): scan raw text from stdin instead of a
+// hook JSON payload. Exit 1 on hits (rule name + line number only, never the secret),
+// 0 clean, 2 on a missing/unreadable pattern file — so the commit gate fails closed.
 
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -39,10 +43,27 @@ export function isAllowlisted(filePath, allowlist) {
   return allowlist.some((entry) => norm.endsWith(String(entry).replace(/\\/g, '/')));
 }
 
+/** Scan an array of text lines against `patterns` (from loadPatterns). Returns hits:
+ * { line, rule } — never the matched text (F36). Lines carrying the inline
+ * `# pragma: allowlist secret` marker are individually suppressed. */
+export function scanLines(lines, patterns) {
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (ALLOWLIST_PRAGMA.test(line)) continue;
+    for (const p of patterns) {
+      if (p.regex.test(line)) {
+        hits.push({ line: i + 1, rule: p.name });
+        break; // one hit per line is enough signal; avoid duplicate noise
+      }
+    }
+  }
+  return hits;
+}
+
 /** Scan a file on disk against `patterns` (from loadPatterns). Returns an array of
  * hits: { file, line, rule } — never the matched text (F36). `allowlist` is a list of
- * file paths/suffixes whose findings are fully suppressed (fixtures). Lines carrying
- * the inline `# pragma: allowlist secret` marker are individually suppressed. */
+ * file paths/suffixes whose findings are fully suppressed (fixtures). */
 export function scanFile(filePath, patterns, allowlist = []) {
   if (isAllowlisted(filePath, allowlist)) return [];
   let content;
@@ -51,19 +72,7 @@ export function scanFile(filePath, patterns, allowlist = []) {
   } catch {
     return [];
   }
-  const lines = content.split('\n');
-  const hits = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (ALLOWLIST_PRAGMA.test(line)) continue;
-    for (const p of patterns) {
-      if (p.regex.test(line)) {
-        hits.push({ file: filePath, line: i + 1, rule: p.name });
-        break; // one hit per line is enough signal; avoid duplicate noise
-      }
-    }
-  }
-  return hits;
+  return scanLines(content.split('\n'), patterns).map((h) => ({ file: filePath, ...h }));
 }
 
 function readStdinSync() {
@@ -79,7 +88,27 @@ function loudError(message) {
   process.exit(2);
 }
 
+/** `--stdin` mode: scan raw stdin text (githooks/pre-commit pipes the staged added
+ * lines here). Exit 1 on hits, 0 clean, 2 (via loudError) if patterns can't load. */
+function mainStdin() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const patternsPath = path.join(here, 'secret-patterns.txt');
+  let patterns;
+  try {
+    patterns = loadPatterns(patternsPath);
+  } catch (e) {
+    loudError(`secret-patterns.txt missing or unreadable at ${patternsPath} — input was NOT scanned: ${e.message}`);
+    return;
+  }
+  const hits = scanLines(readStdinSync().split('\n'), patterns);
+  if (hits.length === 0) process.exit(0);
+  const lines = hits.map((h) => `  added line ${h.line} — rule '${h.rule}'`).join('\n');
+  process.stderr.write(`secret-scan: possible secret(s) in input:\n${lines}\n`);
+  process.exit(1);
+}
+
 function main() {
+  if (process.argv.includes('--stdin')) return mainStdin();
   let payload;
   try {
     const raw = readStdinSync();
@@ -95,7 +124,6 @@ function main() {
 
   if (!existsSync(filePath)) process.exit(0); // file not on disk — nothing to scan
 
-  const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const here = path.dirname(fileURLToPath(import.meta.url));
   const patternsPath = path.join(here, 'secret-patterns.txt');
   const allowlistPath = path.join(here, 'secret-allowlist.txt');

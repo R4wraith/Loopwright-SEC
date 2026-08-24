@@ -7,9 +7,13 @@ column position (`| F# | sev | type | status | … |`), so do not reorder or ren
 
 - **sev:** blocker | high | med | low | nit
 - **status:** open → planned → fixed → verified → closed  (plus: accepted [needs a rationale] | wontfix)
-- **GATE (checked at every milestone boundary):** no `blocker` or `high` row may be in any status
-  other than `verified`, `closed`, or `accepted`. Assert with `.claude/scripts/check-gate.sh`.
-  Note: `wontfix` does NOT satisfy the gate for a `blocker`/`high` — to leave one unresolved you must
+- **GATE (checked at every milestone boundary by `.claude/scripts/check-gate.sh`):** no `blocker` or
+  `high` row may be in any status other than `verified`, `closed`, or `accepted` — and the gate also
+  validates receipts: a `verified`/`closed` blocker/high row must carry `<verifier> · <re-run command>`
+  in its `verified` column (the independent re-verifier plus the command reproducing the red→green
+  evidence); an `accepted` one must carry its rationale in `mitigation`. The gate checks receipt
+  FORMAT, not truth — the re-verifier's fresh read is the real authority (see `agents/reviewer.md`).
+  `wontfix` does NOT satisfy the gate for a `blocker`/`high` — to leave one unresolved you must
   consciously mark it `accepted` with a rationale.
 - **type (free-form; suggested AppSec vocabulary):** the `type` column stays free-form — the gate only
   reads `sev`+`status`, so adding a type never needs a schema/script change. Suggested set for AppSec
@@ -22,7 +26,7 @@ column position (`| F# | sev | type | status | … |`), so do not reorder or ren
   references live in `.claude/PERF.md`, not in this table.
 
 Example row (delete once real findings exist):
-`| F1 | high | injection | verified | parametrize the query | reviewer | appsec-reviewer |`
+`| F1 | high | injection | verified | parametrize the query | appsec-reviewer · pytest tests/test_query.py::test_f1 | reviewer |`
 
 | ID | sev | type | status | mitigation | verified | source |
 |----|-----|------|--------|------------|----------|--------|

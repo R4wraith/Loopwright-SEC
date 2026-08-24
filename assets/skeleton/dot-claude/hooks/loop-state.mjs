@@ -76,7 +76,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   ledger: Object.freeze({
     rotate_lines: 5000,
   }),
-  routines: Object.freeze({}), // menu for /routine only — NO hook reads this (§4.5)
 });
 
 const CONFIG_SECTIONS = ['shift', 'run', 'milestone', 'session', 'ledger'];
@@ -93,7 +92,6 @@ const V2_FLAT_MAP = Object.freeze({
 function copyConfig(cfg) {
   const out = {};
   for (const sec of CONFIG_SECTIONS) out[sec] = { ...cfg[sec] };
-  out.routines = { ...(cfg.routines || {}) };
   return out;
 }
 
@@ -120,7 +118,6 @@ export function loadConfig(configPath) {
       }
     }
   }
-  if (parsed.routines && typeof parsed.routines === 'object') cfg.routines = parsed.routines;
   return cfg;
 }
 
@@ -217,7 +214,7 @@ export function freshState(now = nowSec(), config = DEFAULT_CONFIG) {
     run_totals: { shifts: 0, iterations: 0, active_seconds: 0 },
     milestone_gate: 'clear', // clear | pending-approval
     milestone_ticked_count: 0,
-    approval_token: null, // token OBJECT (§4.4); legacy v2 strings tolerated on read
+    approval_token: null, // {value, operator, granted_at, expires_at} (§4.4)
     last_commit_sha: null,
     verified_tree_sha: null,
     journal_dirty: false,
@@ -254,7 +251,12 @@ export function migrateV2State(v2, config = DEFAULT_CONFIG, now = nowSec()) {
     },
     milestone_gate: v2.milestone_gate === 'pending-approval' ? 'pending-approval' : 'clear',
     milestone_ticked_count: Number.isFinite(v2.milestone_ticked_count) ? v2.milestone_ticked_count : 0,
-    approval_token: v2.approval_token ?? null, // legacy string kept; readApprovalToken normalizes
+    // v2 stored a bare string token — normalize to the v3 object ONCE, here at the
+    // migration boundary, so no other reader ever sees a string.
+    approval_token:
+      typeof v2.approval_token === 'string'
+        ? { value: v2.approval_token, operator: 'unknown', granted_at: null, expires_at: null }
+        : v2.approval_token ?? null,
     last_commit_sha: v2.last_commit_sha ?? null,
     verified_tree_sha: v2.verified_tree_sha ?? null,
   };
@@ -409,53 +411,34 @@ export function setVerifiedTreeSha(state, sha) {
 }
 
 // ---------------------------------------------------------------------------
-// Approval tokens — objects with operator + expiry (§4.4, O1).
+// Approval tokens — {value, operator, granted_at, expires_at} (§4.4, O1).
 // ---------------------------------------------------------------------------
 
-/** v2 token-VALUE minting carried: self ⇒ `self:<rationale-or-ISO>`; else the
- * explicit token or `approved-<epoch>`. */
-export function resolveApprovalToken({ self = false, rationale = '', explicitToken = '' } = {}, now = nowSec()) {
-  if (self) {
-    const why = rationale && String(rationale).trim() ? String(rationale).trim() : new Date(now * 1000).toISOString();
-    return `self:${why}`;
-  }
-  return explicitToken && String(explicitToken).trim() ? String(explicitToken).trim() : `approved-${now}`;
-}
-
-/** Build the v3 token OBJECT: {value, class, operator, granted_at, expires_at}.
- * TTL from milestone.approval_ttl_hours (default 72 h); ttlHours ≤ 0 ⇒ no expiry. */
-export function makeApprovalToken({ self = false, rationale = '', explicitToken = '', operator = 'unknown', ttlHours = DEFAULT_CONFIG.milestone.approval_ttl_hours } = {}, now = nowSec()) {
-  const value = resolveApprovalToken({ self, rationale, explicitToken }, now);
+/** Build the token: value = the explicit token or `approved-<epoch>`. TTL from
+ * milestone.approval_ttl_hours (default 72 h); ttlHours ≤ 0 ⇒ no expiry. */
+export function makeApprovalToken({ explicitToken = '', operator = 'unknown', ttlHours = DEFAULT_CONFIG.milestone.approval_ttl_hours } = {}, now = nowSec()) {
   return {
-    value,
-    class: self ? 'self' : 'human',
+    value: explicitToken && String(explicitToken).trim() ? String(explicitToken).trim() : `approved-${now}`,
     operator: operator && String(operator).trim() ? String(operator).trim() : 'unknown',
     granted_at: isoFromSec(now),
     expires_at: Number.isFinite(ttlHours) && ttlHours > 0 ? isoFromSec(now + Math.round(ttlHours * 3600)) : null,
   };
 }
 
-/** Normalize any stored token. Legacy v2 STRING tokens read as
- * {class:"human", operator:"unknown", no expiry} (§4.4, pinned upgrade compat). */
+/** Read a stored token object with defaults; anything else (incl. a hand-edited
+ * string — v2 strings are normalized at the migrateV2State boundary) ⇒ null. */
 export function readApprovalToken(raw) {
-  if (!raw) return null;
-  if (typeof raw === 'string') {
-    return { value: raw, class: 'human', operator: 'unknown', granted_at: null, expires_at: null };
-  }
-  if (typeof raw === 'object') {
-    return {
-      value: raw.value ?? null,
-      class: raw.class === 'self' ? 'self' : 'human',
-      operator: raw.operator || 'unknown',
-      granted_at: raw.granted_at ?? null,
-      expires_at: raw.expires_at ?? null,
-    };
-  }
-  return null;
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    value: raw.value ?? null,
+    operator: raw.operator || 'unknown',
+    granted_at: raw.granted_at ?? null,
+    expires_at: raw.expires_at ?? null,
+  };
 }
 
 /** Expired ⇔ the token carries an expires_at and `now` is at/past it. Tokens
- * without expiry (legacy strings) never expire. */
+ * without expiry never expire. */
 export function isTokenExpired(raw, now = nowSec()) {
   const tok = readApprovalToken(raw);
   if (!tok || !tok.expires_at) return false;
@@ -1021,16 +1004,12 @@ function cmdExtendBudget(args, paths, config, now) {
 
 function cmdApprove(args, paths, config, now) {
   const idx = args.indexOf('--approve');
-  const selfIdx = args.indexOf('--self');
-  const isSelf = selfIdx !== -1;
-  const rationale = isSelf && args[selfIdx + 1] && !args[selfIdx + 1].startsWith('--') ? args[selfIdx + 1] : '';
-  const explicitToken = !isSelf && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : '';
+  const explicitToken = args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : '';
   let state = readState(paths.loopJson, paths.ledger, config, now);
   const operator = resolveOperator({ flag: getFlag(args, '--operator'), projectDir: paths.projectDir });
   const ttl = effectiveBudget(config, state).milestone.approval_ttl_hours;
-  const token = makeApprovalToken({ self: isSelf, rationale, explicitToken, operator, ttlHours: ttl }, now);
+  const token = makeApprovalToken({ explicitToken, operator, ttlHours: ttl }, now);
   appendEvent(paths.ledger, envelope(state, 'approve'), 'approval_granted', {
-    kind: token.class,
     operator: token.operator,
     token: token.value,
     granted_at: token.granted_at,
@@ -1038,7 +1017,7 @@ function cmdApprove(args, paths, config, now) {
   });
   writeState(paths.loopJson, setApprovalToken(state, token));
   process.stdout.write(
-    `Approval token set (${token.value} · ${token.class} · operator ${token.operator} · expires ${token.expires_at || 'never'}). ` +
+    `Approval token set (${token.value} · operator ${token.operator} · expires ${token.expires_at || 'never'}). ` +
       'It will be consumed on the next Stop check while the gate is pending — it never pre-clears a future gate.\n',
   );
   process.exit(0);
@@ -1379,7 +1358,7 @@ function cmdStatus(args, paths, config, now) {
     },
     gate: state.milestone_gate,
     approval_token: token
-      ? { class: token.class, operator: token.operator, granted_at: token.granted_at, expires_at: token.expires_at, expired: isTokenExpired(token, now) }
+      ? { operator: token.operator, granted_at: token.granted_at, expires_at: token.expires_at, expired: isTokenExpired(token, now) }
       : null,
     tasks: {
       open: openTasks.length,
@@ -1398,7 +1377,7 @@ function cmdStatus(args, paths, config, now) {
   }
 
   const tokenText = token
-    ? `${token.class} by ${token.operator}, expires ${token.expires_at || 'never'}${isTokenExpired(token, now) ? ' (EXPIRED)' : ''}`
+    ? `granted by ${token.operator}, expires ${token.expires_at || 'never'}${isTokenExpired(token, now) ? ' (EXPIRED)' : ''}`
     : 'none';
   process.stdout.write(
     [
@@ -1473,7 +1452,7 @@ const USAGE = `Usage: node loop-state.mjs <verb>
   --start-shift [--operator X] [--mode M] [--budget-iters N] [--budget-sec S]
   --end-shift [--reason ${END_REASONS.join('|')}]
   --extend-budget <shift|run>.<key>=<value> [--operator X]
-  --approve [token] [--self [rationale]] [--operator X]
+  --approve [token] [--operator X]
   --set-verified-tree [sha] [--task T#] [--tier T0..T3]
   --task new --title "…" [--milestone M#] [--next "…"]
   --task <T#> --to <${STATUSES.join('|')}> [--next "…"]

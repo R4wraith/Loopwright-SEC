@@ -35,13 +35,13 @@ You steer at the **seams**, not the slices:
 - **Shift boundaries** — when a shift's budget winds down, the loop authors `HANDOFF.md` and stops cleanly; you (or a headless nightly run) start the next shift, which reads the handoff first and resumes exactly where the last one left off. The shift is the unit of "one sitting."
 - **Forks and blockers** — anything irreversible or genuinely ambiguous gets one focused question.
 
-Everything between those — decomposition, the specialist subagents, review, tests, integration, commits, the journal, the ledger — is the agent's job. The design goal is that you're at the seams and the loop runs the rest; in shorthand, roughly **~90% hands-off**. Treat that as the *target shape* of the workflow, not a measured promise — how close you get depends on how clean `idea.md` is and how novel the problem is.
+Everything between those — decomposition, the specialist subagents, review, tests, integration, commits, the journal, the ledger — is the agent's job. How hands-off it actually gets depends on how clean `idea.md` is and how novel the problem is.
 
 ## Why it holds up over long, multi-feature runs
 
 - **Agent teams, not one giant context.** Heavy work is farmed out to parallel subagents, each with its own focused context (and a curated `manifests/` read-list) that returns a tight summary. The main thread stays lean, so the session can carry many features without drowning in its own history. The same property makes it suit **programmatic / headless** operation (Claude Code's SDK / `claude -p`) rather than a single long interactive chat.
 - **Git + the ledger are the memory.** Durable state lives in the journal (`GOAL` / `STATE` / `PROGRESS` / `DECISIONS` / `TASKS` / `HANDOFF`), the append-only `ledger/events.jsonl`, and git. After a context reset, compaction, or a crash, the agent re-reads compact truth (starting with `HANDOFF.md`) and rehydrates `loop.json` from the ledger instead of re-deriving everything — so long runs and fresh shifts resume cleanly with `continue the loop`, another `/loop`, or a new `/start`.
-- **Quality over thrift.** The architecture happens to be context-efficient, but Loopwright does **not** optimize for fewer tokens. It spends what it takes to build a real system from zero and get it right — durable beats cheap.
+- **Tokens go where they compound.** Per-turn context is kept deliberately small (compact journal files, curated read-lists, subagent summaries); depth is paid for at the few points it changes outcomes — the review agents, the milestone gate, `/dream`. Durable beats cheap, and lean per-turn context is what makes durable affordable.
 
 ## Running it unattended
 

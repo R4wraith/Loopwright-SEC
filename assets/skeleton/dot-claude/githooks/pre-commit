@@ -1,9 +1,31 @@
 #!/usr/bin/env bash
+# pre-commit secret gate. One engine: `node hooks/secret-scan.mjs --stdin` scans the
+# staged ADDED lines against secret-patterns.txt (JS regexes, same rules as the
+# PreToolUse/PostToolUse hooks). If node is missing, a pure-grep fallback extracts only
+# the regex field (3rd+) from the pattern file, skipping blank/comment lines and running
+# i-flagged rules with grep -i. Fail-closed: a missing pattern file blocks the commit.
+# Set PRECOMMIT_FORCE_GREP=1 to force the fallback path (used by the test suite).
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
-added="$(git diff --cached -U0 | grep -E '^\+' | sed 's/^\+//')"
-if [ -n "$added" ] && printf '%s\n' "$added" | grep -EnH -f .claude/hooks/secret-patterns.txt - >&2; then
-  echo "pre-commit BLOCKED: possible secret in staged changes." >&2; exit 1
+patterns=".claude/hooks/secret-patterns.txt"
+[ -f "$patterns" ] || { echo "pre-commit BLOCKED: $patterns missing — secret gate cannot run." >&2; exit 1; }
+added="$(git diff --cached -U0 --no-color | grep -E '^\+' | grep -Ev '^\+\+\+ ' | sed 's/^+//')"
+[ -z "$added" ] && exit 0
+if [ -z "${PRECOMMIT_FORCE_GREP:-}" ] && command -v node >/dev/null 2>&1; then
+  if ! printf '%s\n' "$added" | node .claude/hooks/secret-scan.mjs --stdin; then
+    echo "pre-commit BLOCKED: possible secret in staged changes (rule above; line numbers count the added lines)." >&2
+    exit 1
+  fi
+else
+  cs="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 !~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
+  ci="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 ~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
+  hit=0
+  [ -n "$cs" ] && printf '%s\n' "$added" | grep -Eq -f <(printf '%s\n' "$cs") && hit=1
+  [ -n "$ci" ] && printf '%s\n' "$added" | grep -Eqi -f <(printf '%s\n' "$ci") && hit=1
+  if [ "$hit" -eq 1 ]; then
+    echo "pre-commit BLOCKED: possible secret in staged changes (grep fallback; install node for rule names)." >&2
+    exit 1
+  fi
 fi
 exit 0

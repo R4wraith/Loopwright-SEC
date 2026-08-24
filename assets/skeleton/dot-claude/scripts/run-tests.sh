@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
-# Run the project's test suite. Default: full suite (backward compatible).
-# --changed[=<base>]: scope to packages/files touched since <base> (default: merge-base with
-#   main/origin main, falling back to HEAD~1) — SP3/F14 per-slice fast path (T0-T2 verify).
-#   Full, unscoped run is reserved for milestone/pre-push (T3) — see .claude/commands/loop.md.
+# Run the project's test suite. Default: full suite.
+# --changed[=<base>]: per-slice fast path (verify tiers T0-T2; the full, unscoped run is
+#   reserved for milestone/pre-push T3 — tiers defined in .claude/commands/loop.md step 5).
+#   Base defaults to merge-base with origin/main|main, falling back to HEAD~1.
+#   HONEST SCOPING NOTE: --changed gates per TOOLCHAIN, not per test. Go is truly scoped
+#   (only changed packages run). Cargo/npm/pytest run their FULL suite whenever any of
+#   their files changed — the labels below say so; a toolchain none of whose files changed
+#   is skipped entirely.
 #
-# Escape hatch (F24, SP6): an optional, project-authored executable at
-# .claude/scripts/test-cmd is the documented way to register a custom test runner for a
-# stack this script doesn't recognize. Its mere presence counts as a "matched" stack — see
-# references/blueprint.md for how to use it.
+# Escape hatch: an optional, project-authored executable at .claude/scripts/test-cmd is the
+# documented way to register a custom test runner for a stack this script doesn't recognize.
+# Its mere presence counts as a "matched" stack. It receives no arguments — no scoping.
+#
+# Test discipline (binds to every green claim; see agents/test-engineer.md):
+#   - Red before green: before trusting a new test's pass, run a command that can show it
+#     fail (the single test file, pre-fix) — a test never seen red proves nothing.
+#   - Never weaken or delete a test to go green.
+#   - No tautological assertions: expected values come from an independent source of truth
+#     (known-good literal, worked example, spec), never recomputed the way the code does.
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
@@ -47,7 +57,7 @@ if [ "$mode" = "changed" ]; then
   ran=0
   if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1 \
      && printf '%s\n' "$changed_files" | grep -qE '\.rs$|Cargo\.toml$'; then
-    echo "==> cargo test (changed)"; cargo test --all || s=1; ran=1
+    echo "==> cargo test (full suite — triggered by changed .rs/Cargo.toml)"; cargo test --all || s=1; ran=1
   fi
   if [ -f go.mod ] && command -v go >/dev/null 2>&1 \
      && printf '%s\n' "$changed_files" | grep -q '\.go$'; then
@@ -58,15 +68,15 @@ if [ "$mode" = "changed" ]; then
   fi
   if [ -f package.json ] && command -v npm >/dev/null 2>&1 \
      && printf '%s\n' "$changed_files" | grep -qE '\.(m|c)?[jt]sx?$'; then
-    echo "==> npm test (changed)"; npm test --silent || s=1; ran=1
+    echo "==> npm test (full suite — triggered by changed JS/TS)"; npm test --silent || s=1; ran=1
   fi
   if { [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pytest.ini ] || [ -d tests ]; } \
      && command -v pytest >/dev/null 2>&1 \
      && printf '%s\n' "$changed_files" | grep -qE '\.py$'; then
-    echo "==> pytest (changed)"; pytest || s=1; ran=1
+    echo "==> pytest (full suite — triggered by changed .py)"; pytest || s=1; ran=1
   fi
   if [ "$ran" -eq 0 ] && [ -x .claude/scripts/test-cmd ]; then
-    echo "==> .claude/scripts/test-cmd (changed)"; .claude/scripts/test-cmd || s=1; ran=1
+    echo "==> .claude/scripts/test-cmd (project override — unscoped)"; .claude/scripts/test-cmd || s=1; ran=1
   fi
   [ "$ran" -eq 0 ] && echo "run-tests.sh --changed: no changed files map to a known test toolchain, nothing to test"
 else
@@ -74,10 +84,10 @@ else
   [ -f Cargo.toml ]   && command -v cargo >/dev/null 2>&1 && { echo "==> cargo test"; cargo test --all || s=1; matched=1; }
   [ -f go.mod ]       && command -v go    >/dev/null 2>&1 && { echo "==> go test";    go test ./...   || s=1; matched=1; }
   [ -f package.json ] && command -v npm   >/dev/null 2>&1 && { echo "==> npm test";   npm test --silent || s=1; matched=1; }
-  # Python (F6): pyproject.toml/setup.py/pytest.ini/tests/ + pytest available.
+  # Python: pyproject.toml/setup.py/pytest.ini/tests/ + pytest available.
   { [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pytest.ini ] || [ -d tests ]; } \
     && command -v pytest >/dev/null 2>&1 && { echo "==> pytest"; pytest || s=1; matched=1; }
-  # Escape hatch (F24): a project-registered override always counts as matched.
+  # Escape hatch: a project-registered override always counts as matched.
   [ -x .claude/scripts/test-cmd ] && { echo "==> .claude/scripts/test-cmd"; .claude/scripts/test-cmd || s=1; matched=1; }
   [ -z "$matched" ] && { echo "tests: FAIL — no recognized stack (cargo/go/npm/pytest) and no .claude/scripts/test-cmd override; nothing was tested"; s=1; }
 fi

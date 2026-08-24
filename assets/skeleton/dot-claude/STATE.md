@@ -12,7 +12,6 @@ human-meaningful Milestone number here and does NOT duplicate the iteration coun
 **Env:** {{ENV_NOTES}}
 **Blockers:** confirm/override language (D2) before keystone codegen.
 **Progress cursor:** 0 <!-- PROGRESS.md entry index folded into "Milestone digests" below. Orient reads only PROGRESS entries after this cursor (last k=5, default) plus this file in full — never the whole PROGRESS. Advances only at a milestone boundary. -->
-**Last-dream:** none <!-- Watermark for `/dream`'s freshness gate — set to "<commit-sha> · <date>" by `/dream` after each run. "none" means dream has never run. -->
 
 ## Milestone digests
 

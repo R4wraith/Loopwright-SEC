@@ -1,7 +1,7 @@
 {
   "name": "loopwright",
   "displayName": "Loopwright",
-  "version": "2.0.0",
+  "version": "3.2.0",
   "description": "Scaffold a complete, drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state. Use for autonomous/agentic project setup, a self-driving build loop, or a multi-agent PM-orchestrated .claude harness.",
   "author": {
     "name": "Ofek Moalem"

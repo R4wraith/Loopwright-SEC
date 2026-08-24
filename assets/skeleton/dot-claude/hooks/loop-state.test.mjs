@@ -43,7 +43,6 @@ import {
   setVerifiedTreeSha,
   countTickedMilestones,
   extractOpenBlockerHighIds,
-  resolveApprovalToken,
   makeApprovalToken,
   readApprovalToken,
   isTokenExpired,
@@ -166,16 +165,6 @@ test('loadConfig accepts the v2 FLAT shape, mapping onto shift.*/milestone.* (up
   }
 });
 
-test('loadConfig reads routines as an opaque object (menu only — no hook semantics)', () => {
-  const dir = tmpDir();
-  try {
-    const p = path.join(dir, 'loop-config.json');
-    writeFileSync(p, JSON.stringify({ routines: { nightly: { steps: ['/loop continue'], note: 'n' } } }), 'utf8');
-    assert.deepEqual(loadConfig(p).routines.nightly.steps, ['/loop continue']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 test('effectiveBudget: fresh config wins, budget_override beats config (§5.2)', () => {
   const cfg = loadConfig('/nonexistent');
@@ -310,46 +299,34 @@ test('extractOpenBlockerHighIds: same positional FINDINGS grammar as precompact-
 });
 
 // ---------------------------------------------------------------------------
-// Approval tokens (v2 value minting carried + v3 object/expiry)
+// Approval tokens ({value, operator, granted_at, expires_at} + TTL expiry)
 // ---------------------------------------------------------------------------
 
-test('resolveApprovalToken: v2 value shapes carried verbatim', () => {
-  assert.equal(resolveApprovalToken({ self: true, rationale: 'standing authorization' }, 1000), 'self:standing authorization');
-  assert.equal(resolveApprovalToken({ self: true }, 1000), `self:${new Date(1000 * 1000).toISOString()}`);
-  assert.equal(resolveApprovalToken({}, 1000), 'approved-1000');
-  assert.equal(resolveApprovalToken({ explicitToken: 'human-ok' }, 1000), 'human-ok');
-  assert.equal(resolveApprovalToken({ self: true, rationale: 'why', explicitToken: 'ignored' }, 1000), 'self:why');
-});
-
-test('makeApprovalToken builds the §4.4 object: class, operator, granted_at, expires_at = granted + TTL', () => {
+test('makeApprovalToken builds the §4.4 object: value, operator, granted_at, expires_at = granted + TTL', () => {
   const tok = makeApprovalToken({ operator: 'ofek', ttlHours: 72 }, 1000);
-  assert.equal(tok.class, 'human');
+  assert.equal(tok.value, 'approved-1000');
   assert.equal(tok.operator, 'ofek');
   assert.equal(tok.granted_at, '1970-01-01T00:16:40Z');
   assert.equal(tok.expires_at, '1970-01-04T00:16:40Z');
-  const self = makeApprovalToken({ self: true, rationale: 'standing', operator: 'auto', ttlHours: 0 }, 1000);
-  assert.equal(self.class, 'self');
-  assert.match(self.value, /^self:/);
-  assert.equal(self.expires_at, null, 'ttl 0 ⇒ no expiry');
+  assert.equal(makeApprovalToken({ explicitToken: 'human-ok' }, 1000).value, 'human-ok');
+  assert.equal(makeApprovalToken({ operator: 'auto', ttlHours: 0 }, 1000).expires_at, null, 'ttl 0 ⇒ no expiry');
 });
 
-test('readApprovalToken: legacy v2 STRING tokens read as {class:"human", operator:"unknown", no expiry} (pinned)', () => {
-  const legacy = readApprovalToken('approved-12345');
-  assert.deepEqual(legacy, { value: 'approved-12345', class: 'human', operator: 'unknown', granted_at: null, expires_at: null });
-  const legacySelf = readApprovalToken('self:why');
-  assert.equal(legacySelf.class, 'human', 'spec letter: ALL legacy strings read as human/no-expiry');
+test('readApprovalToken: object with defaults; null/non-object ⇒ null (strings normalize only at migrateV2State)', () => {
   assert.equal(readApprovalToken(null), null);
-  const obj = readApprovalToken({ value: 'v', class: 'self', operator: 'ofek', granted_at: 'g', expires_at: 'e' });
-  assert.equal(obj.class, 'self');
+  assert.equal(readApprovalToken('approved-12345'), null);
+  const obj = readApprovalToken({ value: 'v', operator: 'ofek', granted_at: 'g', expires_at: 'e' });
+  assert.deepEqual(obj, { value: 'v', operator: 'ofek', granted_at: 'g', expires_at: 'e' });
+  assert.equal(readApprovalToken({ value: 'v' }).operator, 'unknown');
 });
 
-test('isTokenExpired: past expiry ⇒ true; before ⇒ false; no expiry (legacy) ⇒ never', () => {
+test('isTokenExpired: past expiry ⇒ true; before ⇒ false; no expiry ⇒ never', () => {
   const tok = makeApprovalToken({ operator: 'o', ttlHours: 1 }, 1000); // expires at 4600
   assert.equal(isTokenExpired(tok, 1000), false);
   assert.equal(isTokenExpired(tok, 4599), false);
   assert.equal(isTokenExpired(tok, 4600), true);
   assert.equal(isTokenExpired(tok, 999999), true);
-  assert.equal(isTokenExpired('approved-1', 999999999), false, 'legacy strings never expire');
+  assert.equal(isTokenExpired({ value: 'v', expires_at: null }, 999999999), false, 'no expiry never expires');
   assert.equal(isTokenExpired(null, 1), false);
 });
 
@@ -450,7 +427,11 @@ test('a v2 flat loop.json (no schema field) migrates in-memory: position preserv
     assert.deepEqual(s.run_totals, { shifts: 1, iterations: 7, active_seconds: 50 });
     assert.equal(s.milestone_gate, 'pending-approval');
     assert.equal(s.milestone_ticked_count, 2);
-    assert.equal(s.approval_token, 'self:why', 'legacy string token kept as-is (readApprovalToken normalizes)');
+    assert.deepEqual(
+      s.approval_token,
+      { value: 'self:why', operator: 'unknown', granted_at: null, expires_at: null },
+      'legacy v2 string token normalized to the object ONCE at the migration boundary',
+    );
     assert.equal(s.last_commit_sha, 'abc');
     assert.equal(s.verified_tree_sha, 'tree1');
     assert.deepEqual(s.budget, { max_iterations: 10, max_wall_clock_sec: 111, idle_gap_cap_sec: 60 });
@@ -529,7 +510,6 @@ test('rehydrateFromLedger restores every §2.3 field with loop.json deleted mid-
     assert.equal(s.milestone_gate, 'pending-approval', '§2.3.3 gate');
     const tok = readApprovalToken(s.approval_token);
     assert.equal(tok.operator, 'ofek', '§2.3.4 approval token restored with operator');
-    assert.equal(tok.class, 'human');
     assert.equal(tok.expires_at, readApprovalToken(baseline.approval_token).expires_at, 'expiry restored');
     assert.equal(s.last_commit_sha, 'c0ffee1234', '§2.3.5 last_commit_sha (no HEAD forgiveness)');
     assert.equal(s.verified_tree_sha, 'treesha9999', '§2.3.6 verified stamp survives (no later commit)');
@@ -720,7 +700,7 @@ test('--start-shift resets per-shift fields, PRESERVES watermarks/approvals, inc
     st.milestone_ticked_count = 3;
     st.last_commit_sha = 'keepme';
     st.verified_tree_sha = 'keeptree';
-    st.approval_token = { value: 'v', class: 'human', operator: 'ofek', granted_at: 'g', expires_at: null };
+    st.approval_token = { value: 'v', operator: 'ofek', granted_at: 'g', expires_at: null };
     writeState(path.join(dir, 'loop.json'), st);
     assert.equal(cli(dir, ['--end-shift']).status, 0);
 
@@ -877,21 +857,18 @@ test('--approve writes the token OBJECT and the approval_granted event (who appr
     let r = cli(dir, ['--approve', '--operator', 'ofek']);
     assert.equal(r.status, 0, r.stderr);
     const st = readJson(path.join(dir, 'loop.json'));
-    assert.equal(st.approval_token.class, 'human');
+    assert.match(st.approval_token.value, /^approved-\d+$/);
     assert.equal(st.approval_token.operator, 'ofek');
     assert.ok(st.approval_token.expires_at, '72h TTL stamped');
     assert.equal(st.milestone_gate, 'clear', 'token set never pre-clears or arms the gate');
     const granted = eventsOf(dir, 'approval_granted');
     assert.equal(granted.length, 1);
-    assert.equal(granted[0].data.kind, 'human');
     assert.equal(granted[0].data.operator, 'ofek');
     assert.equal(granted[0].data.expires_at, st.approval_token.expires_at);
 
-    r = cli(dir, ['--approve', '--self', 'standing authorization', '--operator', 'auto']);
+    r = cli(dir, ['--approve', 'human-ok', '--operator', 'ofek']);
     assert.equal(r.status, 0);
-    const g2 = eventsOf(dir, 'approval_granted')[1];
-    assert.equal(g2.data.kind, 'self');
-    assert.match(g2.data.token, /^self:standing authorization$/);
+    assert.equal(eventsOf(dir, 'approval_granted')[1].data.token, 'human-ok', 'explicit token value carried');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

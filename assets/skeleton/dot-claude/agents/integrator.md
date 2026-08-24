@@ -6,7 +6,7 @@ model: sonnet
 ---
 You make the parts one product.
 
-`subagent-context.mjs` prepends your dispatch with the **active task** (`T# (status) — next: …`), the shift line, and the read-list from `manifests/integrator.jsonl` (the wiring/build entry points) — read those first.
+Your dispatch normally opens with the active task (`T# (status) — next: …`), the shift line, and the read-list from `manifests/integrator.jsonl` (the wiring/build entry points; injected by `hooks/subagent-context.mjs`) — read those first. If the header or read-list is missing, locate the build/run entry points yourself and say so in your report.
 
 - Wire the components into one buildable, runnable artifact.
 - Smoke test each slice end-to-end: real-ish input flows through the whole pipeline and produces the expected effect.

@@ -172,7 +172,7 @@ test('gate pending WITH a valid token object: consumes it (approval_consumed), c
   const dir = tmpDir();
   try {
     const now = nowSec();
-    const token = { value: 'human-ok', class: 'human', operator: 'ofek', granted_at: null, expires_at: null };
+    const token = { value: 'human-ok', operator: 'ofek', granted_at: null, expires_at: null };
     const { status, stdout, stderr, finalState, ledgerFile } = runHook(dir, {
       loopJson: baseState(now, { milestone_gate: 'pending-approval', approval_token: token }),
       stateMd: TICKED_MD,
@@ -182,45 +182,31 @@ test('gate pending WITH a valid token object: consumes it (approval_consumed), c
     assert.equal(finalState.milestone_gate, 'clear');
     assert.equal(finalState.approval_token, null);
     assert.equal(finalState.milestone_ticked_count, 1);
-    assert.match(stderr, /human-approved/i);
+    assert.match(stderr, /approved by ofek/i);
     const consumed = eventsOf(ledgerFile, 'approval_consumed');
     assert.equal(consumed.length, 1);
-    assert.deepEqual(consumed[0].data, { kind: 'human', operator: 'ofek', milestone_count: 1 });
+    assert.deepEqual(consumed[0].data, { operator: 'ofek', milestone_count: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('legacy v2 STRING token still consumes while pending (reads as human, no expiry — upgrade compat)', () => {
+test('v2 STRING token in a v2-flat loop.json: normalized at migration, still consumes while pending (upgrade compat)', () => {
   const dir = tmpDir();
   try {
     const now = nowSec();
-    const { status, stdout, stderr, finalState } = runHook(dir, {
-      loopJson: baseState(now, { milestone_gate: 'pending-approval', approval_token: 'approved-1234' }),
-      stateMd: TICKED_MD,
-    });
+    const v2 = {
+      // no `schema` field ⇒ migrateV2State runs; the string token becomes the object
+      iteration: 1, started_at: now - 10, heartbeat_at: now - 10,
+      milestone_gate: 'pending-approval', milestone_ticked_count: 0,
+      approval_token: 'approved-1234',
+      budget: { max_iterations: 40, max_wall_clock_sec: 21600, idle_gap_cap_sec: 600 },
+    };
+    const { status, stdout, stderr, finalState } = runHook(dir, { loopJson: v2, stateMd: TICKED_MD });
     assert.equal(status, 0);
     assert.ok(!stdout.includes('"decision":"block"'));
     assert.equal(finalState.milestone_gate, 'clear');
-    assert.match(stderr, /human-approved/i, 'legacy strings read as {class:"human"} (§4.4 pinned)');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('a class:"self" token clears the gate and is audit-logged as self-approved', () => {
-  const dir = tmpDir();
-  try {
-    const now = nowSec();
-    const token = { value: 'self:standing authorization', class: 'self', operator: 'testop', granted_at: null, expires_at: null };
-    const { status, stdout, stderr, finalState } = runHook(dir, {
-      loopJson: baseState(now, { milestone_gate: 'pending-approval', approval_token: token }),
-      stateMd: TICKED_MD,
-    });
-    assert.equal(status, 0);
-    assert.ok(!stdout.includes('"decision":"block"'));
-    assert.equal(finalState.milestone_gate, 'clear');
-    assert.match(stderr, /self-approved/i, 'audit trail distinguishes self from human approvals');
+    assert.match(stderr, /approved by unknown: approved-1234/i, 'migrated string token consumed with operator "unknown"');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -274,15 +260,16 @@ test('a token set BEFORE the box is ticked never pre-clears the future gate (v2 
   const dir = tmpDir();
   try {
     const now = nowSec();
+    const early = { value: 'early-token', operator: 'ofek', granted_at: null, expires_at: null };
     const { status, stdout, finalState } = runHook(dir, {
-      loopJson: baseState(now, { milestone_gate: 'clear', approval_token: 'stale-or-early-token' }),
+      loopJson: baseState(now, { milestone_gate: 'clear', approval_token: early }),
       stateMd: TICKED_MD,
     });
     assert.equal(status, 0);
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.decision, 'block', 'the new milestone must get its own block-and-review cycle');
     assert.equal(finalState.milestone_gate, 'pending-approval');
-    assert.equal(finalState.approval_token, 'stale-or-early-token', 'token not consumed until the gate is actually pending');
+    assert.deepEqual(finalState.approval_token, early, 'token not consumed until the gate is actually pending');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -451,7 +438,6 @@ test('expired token: NOT consumed — approval_expired appended, token cleared, 
     const now = nowSec();
     const token = {
       value: 'approved-old',
-      class: 'human',
       operator: 'ofek',
       granted_at: '2026-01-01T00:00:00Z',
       expires_at: '2026-01-04T00:00:00Z', // long past

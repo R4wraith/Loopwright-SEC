@@ -1,6 +1,7 @@
 ---
-description: Scaffold a new Loopwright .claude/ harness for a project (explicit entry point for Step 1–5).
+description: Scaffold a new Loopwright .claude/ harness into a target project (the explicit entry point for Steps 1–5).
 argument-hint: "(optional: target project directory, default is the current directory)"
+disable-model-invocation: true
 allowed-tools: Read, Write, Edit, Bash(mkdir:*), Bash(chmod:*), Bash(grep:*), AskUserQuestion
 ---
 

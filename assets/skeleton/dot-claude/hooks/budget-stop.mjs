@@ -337,10 +337,8 @@ function main() {
         // Consume — only while the gate is ALREADY pending (v2 pinned invariant:
         // a token set early never pre-clears a future milestone's gate; that box
         // always gets at least one real block-and-review cycle).
-        const kindText = tok.class === 'self' ? 'self-approved (standing authorization)' : 'human-approved';
-        process.stderr.write(`budget-stop: milestone gate cleared — ${kindText} by ${tok.operator}: ${tok.value}\n`);
+        process.stderr.write(`budget-stop: milestone gate cleared — approved by ${tok.operator}: ${tok.value}\n`);
         appendEvent(ledger, envelope(state, sid), 'approval_consumed', {
-          kind: tok.class,
           operator: tok.operator,
           milestone_count: tickedCount,
         });

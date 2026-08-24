@@ -1,6 +1,7 @@
 ---
-description: Craft a SOTA idea.md for a project via a principled brainstorming interview, then hand off to /loopwright:new.
+description: Craft idea.md via a principled one-question-at-a-time interview, then hand off to /loopwright:new.
 argument-hint: "(optional: a one-line idea to start from)"
+disable-model-invocation: true
 allowed-tools: Read, Write, Edit, Glob, Grep, AskUserQuestion
 ---
 

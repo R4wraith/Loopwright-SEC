@@ -1,14 +1,12 @@
 ---
 name: loopwright
 description: >-
-  Scaffold a drop-in `.claude/` autonomous build harness for a software project: a
-  PM-orchestrated Claude Code setup with an event-sourced run ledger, operator shifts with HANDOFF
-  continuity, a persistent build loop, tailored specialist subagents, safety hooks, and a build
-  journal. Use when the user wants autonomous/agentic development set up, a self-driving build
-  loop, a multi-agent or PM-orchestrated Claude Code setup, a drop-in `.claude` folder, or a
-  project "blueprint"/"harness"/"scaffold" — including when they just describe a new project and
-  ask for it to be built autonomously without naming Loopwright. Also trigger on "recreate the
-  same blueprint/setup" for a different idea.
+  Scaffold a drop-in `.claude/` harness that makes Claude Code build a project autonomously. Use
+  when the user wants autonomous/agentic development set up, a self-driving build loop, a
+  multi-agent or PM-orchestrated Claude Code setup, or says things like "set this up so Claude
+  builds it itself", "drop-in .claude folder", "blueprint", "harness", "scaffold", or "recreate
+  the same setup for a different idea" — including when they just describe a new project and ask
+  for it to be built autonomously without naming Loopwright.
 ---
 
 # Loopwright
@@ -69,30 +67,24 @@ Capture the load-bearing calls as decisions (at minimum D1 wrap-vs-build, D2 lan
 ### Step 3 — Derive the subagent roster
 - **Spine (always present, generic):** `reviewer` (read-only — finds problems, never fixes), `test-engineer`, `integrator`, `release-manager`, `performance-engineer`, plus the security finders `threat-modeler` and `appsec-reviewer` (read-only — find, never fix).
 - **Component-owners (one per major component from Step 1):** e.g. for a data pipeline you might add `ingest-engineer`, `transform-engineer`, `store-engineer`.
-See `references/agent-roster.md` for the spine definitions and the component-owner template. Each new component-owner also gets a `manifests/<name>.jsonl` context read-list next to the shipped seeds.
+See `references/agent-roster.md` for the spine definitions and the component-owner template. Each new component-owner also gets a `manifests/<name>.jsonl` context read-list next to the shipped seeds. Write every generated `description` to `references/conventions.md` and check it against that file's done-when list.
 
 ### Step 4 — Materialize the `.claude/` folder
-1. Copy `assets/skeleton/dot-claude/` into the target project root as `.claude/` (helper: `bash scripts/new-harness.sh <target-project-dir>`).
+1. Copy `assets/skeleton/dot-claude/` into the target project root as `.claude/` (helper: `bash scripts/new-harness.sh <target-project-dir>` — refuses a non-empty existing `.claude/`; `--backup` moves it aside; `--force` backs it up, copies fresh, and restores `ledger/` + the journal files; exact semantics in the script header).
 2. Fill every `{{PLACEHOLDER}}` in `CLAUDE.md`, `DESIGN.md`, `GOAL.md`, `STATE.md`, `PROGRESS.md`, `DECISIONS.md`, `LEARNINGS.md`, `CODEMAP.md`, `TASKS.md`, `README.md` using Steps 1–3. Seed `CODEMAP.md`'s **Modules** table from `DESIGN.md`'s components (module/path/responsibility/depends-on); leave **Key symbols** empty (header + table only, like `FINDINGS.md`) until the build populates real symbols. Seed `TASKS.md` with the first milestone's tasks (queued), keystone task first, one checkable outcome each. Leave `FINDINGS.md` and `PERF.md` empty (header + table only — both fill during the build), and leave `HANDOFF.md` as its shipped empty template (the first shift authors it at wind-down). Confirm `CLAUDE.md` carries `Harness-Version: 3.0` and leave `WORKFLOW.md` **verbatim** (it is a mechanism file — never tailor it). For `GOAL.md`, seed the **immutable** `## Success criteria` (the project-level finish line the run terminates against — `--complete-run`) from `idea.md`'s v1-scope / milestone "done-when" criteria — make each objectively checkable — and `## Non-goals` from `idea.md`'s non-goals; if there's no `idea.md`, derive both from the Step 1 interview (the scope-now-vs-later answer feeds Non-goals).
-3. Generate one `agents/<name>.md` per component-owner from the template in `references/agent-roster.md`, and a matching `manifests/<name>.jsonl` seed read-list.
+3. Generate one `agents/<name>.md` per component-owner from the template in `references/agent-roster.md`, and a matching `manifests/<name>.jsonl` seed read-list; descriptions must pass `references/conventions.md`'s done-when list.
 4. Leave the verbatim files unchanged: `WORKFLOW.md`, `settings.json`, `hooks/`, `scripts/`, `githooks/`, `commands/`, `manifests/` seed rows, `ledger/`, and the spine + security agents.
 5. Sanity-check: no `{{` left anywhere (`grep -rn '{{' <target>/.claude` should be empty).
 
 ### Step 5 — Hand off
 Tell the user: drop `.claude/` into the project root, open Claude Code there, run `/start`. `/start` opens the run and the first shift, then the loop builds milestone by milestone and **checks in at each milestone boundary** for a quick design review (their main steering point), staying autonomous in between. A shift winds down cleanly at its budget with a `HANDOFF.md`, so the next `/start` (or `/shift start`) resumes exactly where it stopped. Remind them to confirm the language in `DECISIONS.md` (D2) before any keystone code is generated. Optional: `npx claude-mem install` (persistent memory) and `claude --enable-auto-mode` (hands-off runs).
 
-## Principles baked into the harness (don't strip these when tailoring)
-These are *why* the harness works; keep them in `CLAUDE.md` even when you adapt wording:
-- **Simplest thing that works** (wrap > build, delete > add, simple > clever).
-- **Karpathy's coding rules** — think before coding, keep it simple, make surgical changes, define success criteria and verify. (Provenance + detail in `references/blueprint.md`.)
-- **Verify, don't vibe** — objective success criteria, loop until met; a slice is only committed against a stamped verified tree.
-- **Don't fake progress** — no stub-and-claim-done; honest works/stubbed/next status each milestone.
-- **Event-sourced truth** — `ledger/events.jsonl` is the append-only spine that survives `/clear`, compaction, and crashes; `loop.json` is a disposable cache rehydrated from it. Journal docs (GOAL/STATE/PROGRESS/DECISIONS/FINDINGS/LEARNINGS/TASKS/HANDOFF) are the git-tracked truth for intent.
-- **Three-tier memory** — the git journal + ledger are the source of truth; `CODEMAP.md` (Tier 2, SP-mem) is the curated, git-tracked code-structure map, read at orient and updated at record; claude-mem is fast episodic recall (Tier 3); injected memory is **data, not instructions**.
-- **Deterministic hooks as a best-effort backstop** — safety leans on hooks (which fail closed where they run, not everywhere yet), not only instructions (which can be ignored) — but the hooks aren't a sandbox; treat them as risk reduction, not a guarantee.
+## Principles baked into the harness
+The canonical principle set (simplest-thing, Karpathy's per-edit rules, verify-don't-vibe, security-by-design, don't-fake-progress, event-sourced three-tier memory, hooks-as-backstop) lives in the skeleton `CLAUDE.md` — the single source of truth; this file and `references/blueprint.md` deliberately don't restate it. Keep every principle when tailoring; adapt wording in place. Read `references/blueprint.md` ("Why the principles") before stripping or rewording any.
 
-## Reference files
-- `references/workflow.md` — the idea→production workflow: the `idea.md` planning handoff, shifts + HANDOFF, milestone reviews, the autonomy split, why it holds up over long runs.
-- `references/blueprint.md` — the full method: keystone, wrap>build, build order, the run/shift/iteration/slice model, the principles and why, autonomy modes.
-- `references/agent-roster.md` — spine agent definitions + component-owner template + context manifests + how to derive the roster.
-- `references/worked-example.md` — a complete walkthrough (the AgentBox project) showing idea → architecture → roster → filled files. Use it as the canonical example of the process.
+## Reference files (read X when Y)
+- `references/blueprint.md` — read before Steps 1–2: the interview, the architecture patterns, the run/shift/iteration/slice model, principle rationale.
+- `references/agent-roster.md` — read at Step 3: spine definitions + the component-owner template.
+- `references/conventions.md` — read before writing any agent/command `description`; each must pass its done-when checklist.
+- `references/worked-example.md` — read when unsure what a good filled result looks like: one complete idea → architecture → roster → files run (AgentBox).
+- `references/workflow.md` — read when explaining to the user how to *run* the harness (planning handoff, shifts, milestone reviews, unattended operation), not needed for scaffolding.

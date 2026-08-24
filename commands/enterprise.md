@@ -1,7 +1,8 @@
 ---
-description: Enrich an existing idea.md into a comprehensive, enterprise-grade PRD — every milestone and every section, in depth (features · style · system design) — via an ultracode multi-agent questionnaire, then install the answers non-destructively back into idea.md.
+description: Deepen an existing idea.md into an enterprise-grade PRD — per-milestone and per-section questionnaires answered by the user, installed back additively (original preserved).
 argument-hint: "(optional: a single milestone id or section name to focus on; default is the WHOLE idea.md)"
-allowed-tools: Read, Write, Edit, Glob, Grep, AskUserQuestion, Task, Workflow, Bash(cp:*), Bash(git:*)
+disable-model-invocation: true
+allowed-tools: Read, Write, Edit, Glob, Grep, AskUserQuestion, Task, Bash(cp:*), Bash(git:*)
 ---
 
 # /loopwright:enterprise
@@ -24,12 +25,12 @@ default is the whole `idea.md`.
 
 - **`idea.md` must already exist** at the project root. If it doesn't, stop and tell the user to run
   `/loopwright:brainstorm` (or hand-write `idea.md`) first — there is nothing to enrich yet.
-- This is an **ultracode** command: it fans out one questionnaire-author agent **per milestone and per section**,
-  which is real multi-agent cost. It runs only when the user has opted into multi-agent orchestration.
-  - If the session is already in **ultracode** mode (a system reminder confirms it), proceed.
-  - Otherwise, tell the user plainly: *"This will spawn ~N agents (one per milestone + one per section of your
-    idea.md). Re-run as `ultracode /loopwright:enterprise` or confirm to proceed."* Get an explicit go-ahead
-    (or the `ultracode` keyword) **before** launching the Workflow. Never fan out silently.
+- **Fan-out is real multi-agent cost.** Phase 2 dispatches one questionnaire-author subagent per milestone
+  and per section via the `Task` tool. Before launching, tell the user plainly: *"This will spawn ~N
+  subagents (one per milestone + one per section of your idea.md)"* and get an explicit go-ahead. Never fan
+  out silently. **Feature-detect, don't assume:** if `Task` isn't in this session's actual tool list, say so
+  and fall back to authoring the questionnaires yourself, one unit at a time in this session — same
+  contract, same coverage, no fan-out.
 
 ## The non-destructive contract (read before touching idea.md)
 
@@ -60,11 +61,11 @@ Record the exact list and **echo it to the user** ("I will enrich these N units,
 The list is the coverage contract for Phases 2–4: **do not miss, jump, or reorder** units. If `$ARGUMENTS`
 scoped the run to one unit, the list is just that one.
 
-### Phase 2 — Fan out questionnaire authoring (ultracode Workflow · Opus orchestrates · Sonnet-5 works)
+### Phase 2 — Fan out questionnaire authoring (parallel Task subagents)
 
-Author and launch a **Workflow**. The orchestrating session runs on **Opus 4.8** (`claude-opus-4-8`); every
-worker `agent()` runs on **Sonnet-5** (`{ model: 'sonnet' }`). Fan out **one worker per unit** from Phase 1
-(pipeline/parallel over the work list). Each worker receives:
+Dispatch **one `Task` worker per unit** from Phase 1, in parallel over the work list (or author each
+unit's questionnaire yourself, sequentially, under the no-`Task` fallback from Preconditions). Each
+worker receives:
 
 - the unit's original text, **plus** the whole `idea.md` as surrounding context (so its questions cohere with the
   keystone, stack, and neighbouring milestones — a milestone PRD must respect the keystone contract).
@@ -104,12 +105,7 @@ but **every unit returns at least one full thread** — none comes back empty. *
 implies parsing untrusted/external input must include a dedicated trust-boundary thread and flag the memory-safe
 stack trade-off, so it lands in the PRD, not the AppSec gate later.
 
-Collect all workers' questionnaires, keyed by unit, back in the orchestrating session.
-
-> **If the `Workflow` tool isn't available** in this environment (its presence depends on the host — ultracode
-> orchestration is not universal), fall back to dispatching the same per-unit workers as parallel **`Task`** calls
-> (still Sonnet-5, still one per unit, same questionnaire contract). The only thing that changes is the
-> orchestration surface; coverage and output shape are identical.
+Collect all workers' questionnaires, keyed by unit, back in this session.
 
 ### Phase 3 — Interview the user, unit by unit (main session, one-at-a-time)
 

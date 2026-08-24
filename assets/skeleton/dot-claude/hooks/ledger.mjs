@@ -297,7 +297,6 @@ export function replay(events) {
       case 'approval_granted':
         state.approval_token = {
           value: data.token ?? null,
-          class: data.kind === 'self' ? 'self' : 'human',
           operator: data.operator || 'unknown',
           granted_at: data.granted_at || ev.ts || null,
           expires_at: data.expires_at ?? null,

@@ -8,7 +8,13 @@ dict in code: a deleted or renamed block degrades visibly, never silently.
 
 ## Phase Index
 
-Hierarchy: run ⊃ shifts ⊃ sessions ⊃ iterations ⊃ slices · milestones ⊃ tasks (work axis).
+Hierarchy (time axis): run (one whole build, `/start` → `--complete-run`) ⊃ shifts (one
+operator + one budget envelope) ⊃ sessions (one Claude Code process; `/clear`/restart starts
+a new one) ⊃ iterations (one `/loop` pass) ⊃ slices (one small verified change). Work axis:
+milestones (`M#` — STATE.md `## Milestones` checkboxes) ⊃ tasks (`T#` — TASKS.md rows).
+Other tokens: `D#`/`F#`/`L#` = one row in DECISIONS/FINDINGS/LEARNINGS.md; verify tiers
+T0–T3 are defined in `commands/loop.md` step 5; `loop-state.mjs` (in `hooks/`) is the status
+CLI; `loop.json` is its git-ignored budget/state cache.
 
 Run
 1. `/start` → `node .claude/hooks/loop-state.mjs --init` — run_started + shift s-001. [required·once per run] (enforced: no_task)
@@ -22,7 +28,7 @@ Iteration — one /loop pass, counted by the Stop hook.
 5. Orient — read HANDOFF.md FIRST, then GOAL/STATE/TASKS (+ CODEMAP at need). [repeatable]
 6. Pick — claim the task before editing code: `--task T# --to in_progress --next "…"`. [required·once per task] (enforced: no_task)
 7. Build — dispatch specialists; update the next-step cell before every dispatch. [required·once per dispatch] (enforced: in_progress)
-8. Verify — run the tier (T0–T3), `git add -A`, stamp `--set-verified-tree`. [required·once per slice] (enforced: verifying)
+8. Verify — run the tier (T0–T3 per loop.md), `git add -A`, stamp `--set-verified-tree`. [required·once per slice] (enforced: verifying)
 9. Commit — staged-tree check, then a small Conventional Commit. [required·once per slice] (enforced: committing)
 10. Record — PROGRESS/STATE/TASKS updated; commit the journal set incl. the ledger. [required·once per slice] (enforced: done)
 11. Stop — budget-stop meters budgets + the milestone gate; obey its blocks. [repeatable]
@@ -30,9 +36,9 @@ Iteration — one /loop pass, counted by the Stop hook.
 Milestone
 12. Boundary: tick STATE.md `## Milestones`, post the review, wait for approval. [required·once per milestone] (enforced: gate_pending)
 
-Statuses: task statuses from `tasks.mjs STATUSES` (queued, planning, in_progress,
-verifying, committing, done, blocked, dropped) + pseudo-statuses computed from
-loop.json (winddown, gate_pending, no_task — they outrank task statuses).
+Statuses: task statuses from `hooks/tasks.mjs` `STATUSES` (queued, planning, in_progress,
+verifying, committing, done, blocked, dropped) + pseudo-statuses computed from loop.json
+rather than any task row (winddown, gate_pending, no_task — they outrank task statuses).
 
 ## Status blocks
 
@@ -47,7 +53,7 @@ This task is queued — no work has started on it.
 You are decomposing this task — no code edits in this status.
 1. Write the slice plan where it lives (DESIGN.md notes or the dispatch prompt), one checkable success criterion per slice.
 2. MUST move to build before editing code: `node .claude/hooks/loop-state.mjs --task T# --to in_progress --next "<first slice>"`.
-3. Hit a real fork or a trust-boundary guess? `--to blocked` and record the D#/F# instead.
+3. Hit a real fork or a trust-boundary guess? `--to blocked` and record the DECISIONS.md D# / FINDINGS.md F# row instead.
 [/workflow-state:planning]
 
 [workflow-state:in_progress]

@@ -26,12 +26,5 @@
   "ledger": {
     "rotate_lines": 5000
   },
-  "_ledger_comment": "At shift end, when ledger/events.jsonl exceeds this many lines it is moved to ledger/archive/ and reseeded with one ledger_rotated genesis event whose carried snapshot keeps replay and --shifts history archive-free.",
-  "routines": {
-    "end-of-shift": { "steps": ["/dream", "/handoff"], "note": "run before leaving" },
-    "morning-orient": { "steps": ["Read .claude/HANDOFF.md in full", "/status"], "note": "incoming-operator digest" },
-    "nightly": { "steps": ["/loop continue", "/handoff"], "note": "headless; budget backstop bounds it" },
-    "full-check": { "steps": ["bash .claude/scripts/run-tests.sh", "bash .claude/scripts/check.sh", "bash .claude/scripts/check-gate.sh"], "note": "full sweep" }
-  },
-  "_routines_comment": "The /routine menu ONLY (§4.5). No hook reads this key — the deterministic seams (handoff-on-winddown, SessionEnd checkpoint, budget stop) are hooks, so a typo here can never break enforcement. /routine <name> executes the steps in order and finishes with loop-state --log-routine <name>."
+  "_ledger_comment": "At shift end, when ledger/events.jsonl exceeds this many lines it is moved to ledger/archive/ and reseeded with one ledger_rotated genesis event whose carried snapshot keeps replay and --shifts history archive-free."
 }

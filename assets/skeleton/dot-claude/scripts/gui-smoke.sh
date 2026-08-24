@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GUI smoke-shot TEMPLATE (SP7/F8) — a project fills in the TODOs below; the harness never
+# GUI smoke-shot TEMPLATE — a project fills in the TODOs below; the harness never
 # runs this unmodified. Unit tests + a green `check.sh`/`run-tests.sh` verify LOGIC, not
 # what actually renders — they miss the class of bug where the component behaves correctly
 # but ships visually broken (a prior real build shipped exactly this: a Settings panel with no

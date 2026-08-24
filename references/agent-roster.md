@@ -20,7 +20,13 @@ Five role-agents plus two read-only security finders:
 
 The two security finders hold **no edit tools** — separation of duties is enforced *mechanically*. Their findings become rows in `FINDINGS.md`, which the milestone gate checks.
 
-## Context manifests (subagent-context, v3)
+## Finding lifecycle (canonical — each brief carries a one-line binding of this)
+One finding = one `F#` row in `.claude/FINDINGS.md`; that file's header defines the severity vocabulary (`blocker | high | med | low | nit`), the statuses, and the milestone gate (no `blocker`/`high` in any status but `verified`/`closed`/`accepted`; `wontfix` never clears it). The choreography:
+1. A **finder** (reviewer / appsec-reviewer / threat-modeler — all read-only) *reports* the row; the **PM** writes it and commits the journal at the loop's Record step.
+2. A fix lands via the owning component-owner + **test-engineer**, with a regression/abuse test seen red pre-fix and green post-fix → status `fixed`.
+3. Only an **independent re-verifier** (reviewer or appsec-reviewer) who did not author the fix reads it fresh and *authorizes* the `fixed → verified` flip; the PM records it. Only `blocker`/`high` arm this fix loop; `med`/`low`/`nit` ride along logged.
+
+## Context manifests
 Every subagent type can carry a curated read-list at `manifests/<subagent_type>.jsonl` (named for the `subagent_type` the Task tool is invoked with). On each Task dispatch, `hooks/subagent-context.mjs` prepends the rows to the dispatch prompt as a **read list** — paths + reasons, never inlined content; the subagent holds Read and fetches the files itself. Good rows are the files that agent should **always** see regardless of the task — the keystone contract, the spec section it reviews against, the test-conventions file. The shipped seeds (`reviewer.jsonl`, `test-engineer.jsonl`, `integrator.jsonl`) carry one seed row each; add real rows when you tailor, and drop a `manifests/<name>.jsonl` next to them for each new component-owner.
 
 ## Component-owner template
@@ -44,9 +50,10 @@ Keep it as simple as it can be while doing its job. Report what you built and an
 Guidance for filling it:
 - The **keystone owner** is special — mark it `-architect`, and its brief should stress: small, versioned, validated, codegen-friendly, the thing everything binds to.
 - Give each component-owner a **clear boundary** so two agents don't fight over the same files. The PM claims the task (`--task T# --to in_progress`) before any owner is dispatched, and keeps the next-step cell execution-precise before every dispatch — that cell is the crash-resume pointer.
+- **Validate inputs before dispatch.** Before spawning any owner, the PM confirms the task is claimed, the next-step cell says exactly what to do, and every file the dispatch names exists. A bad path, unclaimed task, or empty scope should fail here — at dispatch — not inside the subagent.
 - If a component parses external/untrusted input, say so explicitly — it changes how it's written and tested.
-- **Model routing (SP3):** the template default is `model: sonnet` — routine component-owners execute non-keystone code; risk is caught at verify (the opus `reviewer`), not by the owner's own model. Set `model: opus` on the keystone `-architect` owner (it owns the contract everything binds to) and on any owner of a component that parses untrusted input or holds a keystone-level contract. Don't set every component-owner to opus — that's the "Opus everywhere" posture this template deliberately avoids.
-- **Codemap ownership (SP-mem, Tier 2):** each component-owner keeps `.claude/CODEMAP.md` current for the module(s) it owns — the scaffolder seeds the Modules table from `DESIGN.md`'s components at materialize time; the owner updates its rows (contracts, `depends on`/`callers` edges) at the loop's Record step whenever its module's boundary or public contract changes.
+- **Model routing:** the template default is `model: sonnet` — routine component-owners execute non-keystone code; risk is caught at verify (the opus `reviewer`), not by the owner's own model. Set `model: opus` on the keystone `-architect` owner (it owns the contract everything binds to) and on any owner of a component that parses untrusted input or holds a keystone-level contract. Don't set every component-owner to opus — that's the "Opus everywhere" posture this template deliberately avoids.
+- **Codemap ownership (memory Tier 2):** each component-owner keeps `.claude/CODEMAP.md` current for the module(s) it owns — the scaffolder seeds the Modules table from `DESIGN.md`'s components at materialize time; the owner updates its rows (contracts, `depends on`/`callers` edges) at the loop's Record step whenever its module's boundary or public contract changes.
 
 ## Example (from the AgentBox project)
 Spine (all seven) + four component-owners:

@@ -15,7 +15,7 @@ Three sanctioned triggers — all human- or seam-initiated single shots:
 **Relationship to the loop's learnings flush.** A lightweight learnings-flush already runs at every milestone boundary as part of `/loop`'s Record step — it captures at least the milestone's hard lessons so the learning tier never sits empty between dream passes. `/dream`'s Phase 1 retro is deeper (xhigh reasoning, mines the full delta since the last watermark); the two are complementary.
 
 ## Phase 0 — Freshness + budget gate
-1. Read the `Last-dream:` watermark (in `.claude/STATE.md`'s header). If absent, treat as "no prior dream" and proceed.
+1. Find the most recent `dream` entry in `.claude/PROGRESS.md` (Phase 4 writes one per pass, carrying `head: <sha>` — that sha is the watermark). If none, treat as "no prior dream" and proceed.
 2. Compute the delta since that watermark: `git log <last-dream-sha>..HEAD`, any newly `fixed`/`verified`/recurring rows in `.claude/FINDINGS.md`, and any new `stubbed:`/dated lines in `.claude/PROGRESS.md`. **If the delta is empty** (same commit, no new findings activity, no new PROGRESS lines) → report "nothing new to reflect on since <last-dream-sha>" and **exit without doing Phases 1-4**. Dream never fires on stale material.
 3. Check the budget envelope: `node .claude/hooks/loop-state.mjs --status` (shift + run ceilings from `.claude/loop.json` / `.claude/hooks/loop-config.json`). **If the shift's iteration/wall-clock budget is already near its ceiling, or the run has no headroom** → defer, say so plainly, and exit. Dream shares the shift budget envelope with `/loop` — no dedicated sub-budget — and caps itself to **one** pass: one retro + one brainstorm + one queue-write (plus, only when Phase 2 explicitly warrants it, one small capped parallel-exploration fan-out).
 
@@ -41,8 +41,7 @@ Convert the shortlist into concrete entries the resumed loop can pick up, but **
 The loop, on resume, **proposes-vs-disposes** at orient: it treats every `[dream/speculative]` entry as an ordinary candidate it may pick, defer, or reject. Nothing dream writes jumps the milestone-review gate.
 
 ## Phase 4 — Record + close (honesty)
-1. Append one dated `dream` entry to `.claude/PROGRESS.md` that **honestly labels its output as reflection, not shipped work** — format: `<date> — dream. reviewed: <what>. lessons: L#, L#.. queued (speculative): <n> pilot(s) in STATE/<n> in DESIGN. next: <one line>.`
-2. Update the `Last-dream:` watermark in `.claude/STATE.md`'s header to the current `HEAD` commit SHA + date.
+Append one dated `dream` entry to `.claude/PROGRESS.md` that **honestly labels its output as reflection, not shipped work** — format: `<date> — dream. head: <HEAD sha>. reviewed: <what>. lessons: L#, L#.. queued (speculative): <n> pilot(s) in STATE/<n> in DESIGN. next: <one line>.` (the `head:` sha is the watermark Phase 0 reads next time — dream's only state, kept in the append-only journal, not STATE.md).
 
 ## HONESTY RAILS (non-negotiable, apply across all five phases)
 `/dream` is a bounded reflective pass, **not** an ideation loop and not a build step:
