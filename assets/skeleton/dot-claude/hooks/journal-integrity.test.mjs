@@ -1,4 +1,4 @@
-// v3 journal-integrity.test.mjs — the PostToolUse(Bash) "don't fake progress" check.
+// v3 journal-integrity.test.mjs — the "don't fake progress" check (runs inside the Stop hook via checkJournal; standalone here).
 // Carries the v2 F9 pins (advisory on an un-journaled commit; watermark not advanced;
 // isValidSha argv-injection guard; verified_tree stale-partial guard) AND covers the v3
 // additions (§8/WP2): the journal set now includes TASKS.md/HANDOFF.md/ledger; each new
@@ -14,8 +14,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { changedPathsTouchJournal, isValidSha } from './journal-integrity.mjs';
+import { changedPathsTouchJournal, isValidSha, checkJournal, lastLedgerCommitSha, shiftLive } from './journal-integrity.mjs';
 import { appendEvent, readLedger } from './ledger.mjs';
+import { freshState } from './loop-state.mjs';
 
 const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), 'journal-integrity.mjs');
 
@@ -231,7 +232,11 @@ test('lost loop.json does NOT forgive an un-journaled commit: watermark restored
   try {
     initRepo(dir);
     const c1 = head(dir);
-    // Seed the ledger with a prior slice_committed at c1 — the v3 watermark source.
+    // Seed the ledger with a live shift and a prior slice_committed at c1 — the v3
+    // watermark source (G4: without a shift_started the rehydrated state has no live
+    // shift and the check is inert by design).
+    appendEvent(runtimeLedger(dir), { run: 'r-x', shift: 's-001', session: 'cli', actor: 'cli:init' },
+      'shift_started', { seq: 1, operator: 'ofek', mode: 'interactive' });
     appendEvent(runtimeLedger(dir), { run: 'r-x', shift: 's-001', session: 'cli', actor: 'hook:journal-integrity' },
       'slice_committed', { sha: c1, journal_touched: true });
     // A code-only commit lands afterwards.
@@ -362,6 +367,124 @@ test('LOOPWRIGHT_HOOKS=0 disables the hook: exit 0, no advisory even on an un-jo
     assert.equal(status, 0);
     assert.ok(!stdout.includes('"decision":"block"'));
     assert.match(stderr, /disabled|LOOPWRIGHT_HOOKS=0/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G4 — inert outside a live shift (fitness checklist #3: a human commit made
+// with no shift open never blocks or nags a later session)
+// ---------------------------------------------------------------------------
+
+/** Schema-3 state (no v2 migration) with the shift fields under test. */
+function s3(over = {}) {
+  return { ...freshState(1000), ...over };
+}
+
+test('no live shift (schema-3, shift_id null): un-journaled commit → NO advisory, loop.json untouched', () => {
+  const dir = tmpDir();
+  try {
+    initRepo(dir);
+    const before = head(dir);
+    writeFileSync(path.join(dir, 'code.txt'), 'human fix\n', 'utf8');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'fix: by a human, no shift']);
+    const state = s3({ last_commit_sha: before });
+    const { status, stdout, stderr, finalState } = runHook(dir, { loopJsonState: state, command: 'git commit' });
+    assert.equal(status, 0);
+    assert.equal(stdout.trim(), '', `expected silence, got: ${stdout}`);
+    assert.match(stderr, /journal-integrity: no live shift — inert/);
+    assert.deepEqual(finalState, state, 'zero writes outside a shift');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shift ended (shift_ended:true): same commit → inert', () => {
+  const dir = tmpDir();
+  try {
+    initRepo(dir);
+    const before = head(dir);
+    writeFileSync(path.join(dir, 'code.txt'), 'v9\n', 'utf8');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'chore: after the shift closed']);
+    const { stdout } = runHook(dir, {
+      loopJsonState: s3({ shift_id: 's-001', shift_seq: 1, shift_ended: true, last_commit_sha: before }),
+      command: 'git commit',
+    });
+    assert.equal(stdout.trim(), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('live shift (schema-3): the advisory still fires — the gate is inert-outside, not disabled', () => {
+  const dir = tmpDir();
+  try {
+    initRepo(dir);
+    const before = head(dir);
+    writeFileSync(path.join(dir, 'code.txt'), 'v1\n', 'utf8');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'feat: code only']);
+    const { stdout } = runHook(dir, {
+      loopJsonState: s3({ shift_id: 's-001', shift_seq: 1, shift_ended: false, last_commit_sha: before }),
+      command: 'git commit',
+    });
+    assert.equal(JSON.parse(stdout).decision, 'block');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stop_hook_active one-shot: advisory NOT re-emitted in the same turn, but state is still written', () => {
+  const dir = tmpDir();
+  try {
+    initRepo(dir);
+    const before = head(dir);
+    writeFileSync(path.join(dir, 'code.txt'), 'v1\n', 'utf8');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'feat: code only']);
+    const loopJsonPath = path.join(dir, 'loop.json');
+    writeFileSync(loopJsonPath, JSON.stringify(s3({ shift_id: 's-001', shift_seq: 1, last_commit_sha: before })), 'utf8');
+    const res = spawnSync(process.execPath, [HOOK], {
+      input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: true }),
+      encoding: 'utf8',
+      cwd: dir,
+      env: {
+        ...process.env,
+        LOOPWRIGHT_HOOKS: '',
+        LOOPWRIGHT_SESSION_ID: '',
+        LOOPWRIGHT_LOOP_JSON: loopJsonPath,
+        LOOPWRIGHT_LEDGER: runtimeLedger(dir),
+        LOOPWRIGHT_PROJECT_DIR: dir,
+      },
+    });
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), '', 'no second block in the same turn');
+    const st = JSON.parse(readFileSync(loopJsonPath, 'utf8'));
+    assert.equal(st.journal_dirty, true, 'the dirty flag still lands');
+    assert.equal(sliceCommitted(runtimeLedger(dir)).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkJournal (pure): not a git repo → {advisory:null, changed:false}; shift_started.head is a ledger watermark', () => {
+  const dir = tmpDir();
+  try {
+    const state = s3({ shift_id: 's-001' });
+    const res = checkJournal({ state, ledger: runtimeLedger(dir), sid: 'x', cwd: dir });
+    assert.equal(res.advisory, null);
+    assert.equal(res.changed, false);
+    assert.equal(res.state, state);
+    const events = [
+      { event: 'slice_committed', data: { sha: 'a'.repeat(40) } },
+      { event: 'shift_started', data: { seq: 2, head: 'b'.repeat(40) } },
+    ];
+    assert.equal(lastLedgerCommitSha(events), 'b'.repeat(40), 'a later shift start moves the watermark');
+    assert.equal(shiftLive(state), true);
+    assert.equal(shiftLive(s3()), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

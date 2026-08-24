@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
-# pre-commit secret gate. One engine: `node hooks/secret-scan.mjs --stdin` scans the
-# staged ADDED lines against secret-patterns.txt (JS regexes, same rules as the
-# PreToolUse/PostToolUse hooks). If node is missing, a pure-grep fallback extracts only
-# the regex field (3rd+) from the pattern file, skipping blank/comment lines and running
-# i-flagged rules with grep -i. Fail-closed: a missing pattern file blocks the commit.
+# pre-commit secret gate. One engine: `node hooks/secret-scan.mjs --diff` scans the
+# staged ADDED lines, per file, against secret-patterns.txt (JS regexes, same rules,
+# default exclusions — .env*, *.example, fixtures/, __snapshots__/, JWT/password rules off
+# in test files — and secret-allowlist.txt as the PostToolUse hook and check.sh). If node
+# is missing, a pure-grep fallback extracts only the regex field (3rd+) from the pattern
+# file (no per-file exclusions), running i-flagged rules with grep -i. Fail-closed: a
+# missing pattern file blocks the commit.
 # Set PRECOMMIT_FORCE_GREP=1 to force the fallback path (used by the test suite).
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
 patterns=".claude/hooks/secret-patterns.txt"
 [ -f "$patterns" ] || { echo "pre-commit BLOCKED: $patterns missing — secret gate cannot run." >&2; exit 1; }
-added="$(git diff --cached -U0 --no-color | grep -E '^\+' | grep -Ev '^\+\+\+ ' | sed 's/^+//')"
+# .claude/hooks/ is excluded here exactly as in check.sh and CI: the pattern file and the
+# hook test fixtures are secret-shaped by design (the PostToolUse scan still covers writes there).
+diff="$(git diff --cached -U0 --no-color -- . ':(exclude).claude/hooks')"
+added="$(printf '%s\n' "$diff" | grep -E '^\+' | grep -Ev '^\+\+\+ ' | sed 's/^+//')"
 [ -z "$added" ] && exit 0
 if [ -z "${PRECOMMIT_FORCE_GREP:-}" ] && command -v node >/dev/null 2>&1; then
-  if ! printf '%s\n' "$added" | node .claude/hooks/secret-scan.mjs --stdin; then
-    echo "pre-commit BLOCKED: possible secret in staged changes (rule above; line numbers count the added lines)." >&2
+  if ! printf '%s\n' "$diff" | node .claude/hooks/secret-scan.mjs --diff; then
+    echo "pre-commit BLOCKED: possible secret in staged changes (file + rule above; line numbers count that file's added lines)." >&2
     exit 1
   fi
 else

@@ -4,6 +4,9 @@ The tracked findings ledger — security findings, review findings, threat-model
 Each row is one finding; the `status` column is what the milestone gate reads. The 7-column layout is
 POSITIONAL and frozen — `loop-state.mjs`/`precompact-anchor.mjs` extract open blocker/high rows by
 column position (`| F# | sev | type | status | … |`), so do not reorder or rename columns.
+- **ID:** mint with `node .claude/hooks/loop-state.mjs --new-id F` → `F-<yyyymmdd>-<4hex>` (e.g. `F-20260824-a3f9`).
+  Collision-free across branches, so this file merges by union (`.claude/.gitattributes`) with no ID clash;
+  legacy sequential `F12` ids still parse. `F#` below is shorthand for "one finding id".
 
 - **sev:** blocker | high | med | low | nit
 - **status:** open → planned → fixed → verified → closed  (plus: accepted [needs a rationale] | wontfix)
@@ -26,7 +29,7 @@ column position (`| F# | sev | type | status | … |`), so do not reorder or ren
   references live in `.claude/PERF.md`, not in this table.
 
 Example row (delete once real findings exist):
-`| F1 | high | injection | verified | parametrize the query | appsec-reviewer · pytest tests/test_query.py::test_f1 | reviewer |`
+`| F-20260824-a3f9 | high | injection | verified | parametrize the query | appsec-reviewer · pytest tests/test_query.py::test_f1 | reviewer |`
 
 | ID | sev | type | status | mitigation | verified | source |
 |----|-----|------|--------|------------|----------|--------|

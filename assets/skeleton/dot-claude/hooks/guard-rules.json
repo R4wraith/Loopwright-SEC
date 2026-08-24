@@ -1,0 +1,21 @@
+{
+  "_comment": "G14 project-extensible guard rules, loaded by guard.mjs (PreToolUse Bash) after its built-in rm/git/pipe-to-shell checks. Each rule is a JS regex tested against every pipeline stage as `<command> <args...>` (wrappers sudo/env/nice/nohup already stripped; quotes resolved). action `block` = exit 2 with the message; `warn` = the tool call is turned into a permission prompt (permissionDecision ask) with the message, so a human confirms and auto-mode does not run it blind. Optional `exempt` regex: a stage matching it is not warned/blocked. Add a rule = one JSON object; delete one you do not want. A malformed file DENIES every Bash call (fail-closed, like a missing secret-patterns.txt) — `node .claude/hooks/guard.mjs --selftest` validates it.",
+  "rules": [
+    { "id": "prisma-reset", "action": "block", "pattern": "^(npx |pnpm |yarn |bunx )?prisma (migrate reset|db push .*--force-reset)", "message": "prisma migrate reset / db push --force-reset drops the database" },
+    { "id": "db-drop", "action": "block", "pattern": "^(dropdb|mysqladmin drop|psql .*(DROP DATABASE|DROP SCHEMA))\\b", "message": "drops a database/schema" },
+    { "id": "publish", "action": "block", "pattern": "^(npm|pnpm|yarn|bun|cargo|twine|gem|flutter pub|dotnet nuget) publish\\b", "message": "publishes a package to a public registry — a human releases" },
+    { "id": "git-tag-push", "action": "block", "pattern": "^git push .*--tags\\b", "message": "pushes all tags (release trigger in most CI setups)" },
+    { "id": "terraform-destroy", "action": "block", "pattern": "^(terraform|tofu|terragrunt) (destroy|apply .*-auto-approve|apply .*-destroy)", "message": "terraform destroy / unattended apply against real infrastructure" },
+    { "id": "pulumi-destroy", "action": "block", "pattern": "^pulumi (destroy|up .*--yes)", "message": "pulumi destroy / unattended up" },
+    { "id": "docker-host-mount", "action": "block", "pattern": "^docker .*(-v|--volume|--mount [^ ]*src=)[ =]?/:", "message": "docker mounting the host root filesystem" },
+    { "id": "docker-privileged", "action": "block", "pattern": "^docker .*--privileged\\b", "message": "docker --privileged (full host access)" },
+    { "id": "docker-prune", "action": "warn", "pattern": "^docker (system|volume|image|container) prune\\b", "message": "docker prune deletes volumes/images shared with other projects" },
+    { "id": "k8s-delete-ns", "action": "block", "pattern": "^kubectl delete (ns|namespace|-A|--all)\\b|^kubectl delete .* --all\\b", "message": "kubectl delete of a namespace / --all" },
+    { "id": "helm-uninstall", "action": "warn", "pattern": "^helm (uninstall|delete)\\b", "message": "helm uninstall removes a live release" },
+    { "id": "cloud-bulk-delete", "action": "block", "pattern": "^(aws s3 (rm|rb) .*(--recursive|--force)|aws (rds|ec2|dynamodb|cloudformation) (delete|terminate)|gcloud .* delete .*--quiet|az .* delete .*--yes)", "message": "bulk delete against cloud resources" },
+    { "id": "gh-repo-delete", "action": "block", "pattern": "^gh repo delete\\b", "message": "deletes a GitHub repository" },
+    { "id": "arbitrary-package-exec", "action": "warn", "pattern": "^(npx|pnpm dlx|yarn dlx|bunx|pipx run|uvx) ", "exempt": "^(npx|pnpm dlx|yarn dlx|bunx) (-y |--yes )?(tsc|tsx|ts-node|jest|vitest|mocha|eslint|prettier|biome|playwright|cypress|turbo|nx|prisma|vite|next|expo|create-)", "message": "runs an arbitrary package straight from the registry (supply-chain risk) — confirm the package" },
+    { "id": "chmod-world", "action": "warn", "pattern": "^(chmod|chown) (-R|--recursive) .*(777| /$)", "message": "recursive permission change tree-wide / to 777" },
+    { "id": "crontab-wipe", "action": "block", "pattern": "^crontab -r\\b", "message": "removes every cron job" }
+  ]
+}

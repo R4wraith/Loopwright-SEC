@@ -16,7 +16,8 @@ set -uo pipefail
 F="${1:-.claude/FINDINGS.md}"
 [ -f "$F" ] || { echo "gate: no FINDINGS.md at $F"; exit 0; }
 # Columns (positional, frozen): | ID | sev | type | status | mitigation | verified | source |
-bad="$(grep -E '^\|[[:space:]]*F[0-9]+[[:space:]]*\|' "$F" | awk -F'|' '
+# IDs: legacy F12 or collision-free F-<yyyymmdd>-<4hex> (tasks.mjs idPattern — keep in sync).
+bad="$(grep -E '^\|[[:space:]]*F(-[0-9]{8}-[0-9a-f]{4}|[0-9]+)[[:space:]]*\|' "$F" | awk -F'|' '
   function trim(x) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", x); return x }
   { sev=trim($3); st=trim($5); mit=trim($6); ver=trim($7);
     if (sev != "blocker" && sev != "high") next;

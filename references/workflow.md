@@ -20,7 +20,7 @@ Capture that thinking as a single high-level design doc. Aim to cover: what it d
 
 ## Step 3 — Hand off to Claude Code + Loopwright
 
-Drop `idea.md` into the (empty) project folder. With Loopwright installed (user-global, or project-scoped in that folder's `.claude/skills/`), ask it to scaffold. Loopwright **reads your `idea.md`**, makes the architecture calls it implies — the keystone, what to wrap vs build, the build order, the subagent roster — and writes the tailored `.claude/` harness into the folder. It only asks you about genuine gaps.
+Drop `idea.md` into the (empty) project folder. With Loopwright installed (user-global, or project-scoped in that folder's `.claude/skills/`), ask it to scaffold. (**Existing repo?** Skip Steps 1–3 and run `/loopwright:adopt`: no `idea.md`, no keystone interview — the harness is merged in additively, `CODEMAP.md` comes from the code, the mission is "land the backlog with CI green", and your `CONTRIBUTING.md`/`CLAUDE.md` conventions win.) Loopwright **reads your `idea.md`**, makes the architecture calls it implies — the keystone, what to wrap vs build, the build order, the subagent roster — and writes the tailored `.claude/` harness into the folder. It only asks you about genuine gaps.
 
 ## Step 4 — Fresh session, then `/start`
 
@@ -31,7 +31,7 @@ Open a **clean** Claude Code session in the project folder and run `/start`. Tha
 You steer at the **seams**, not the slices:
 
 - **The design** — `idea.md` and the architecture direction.
-- **Milestone reviews** — at each milestone boundary the loop posts a short review (what shipped, the key design choices, what's next) and hard-pauses (the gate) until you `--approve`. This is your main steering wheel: approve, adjust the design, or redirect. *Mid-*milestone, it keeps going on its own.
+- **Milestone reviews** — at each milestone boundary the loop posts a short review (what shipped, the key design choices, what's next) into the draft PR body and hard-pauses (the gate) until you approve the PR (or `--approve` locally without `gh`). The agent never merges; CI (`ci/loopwright-gate.yml`) is the headless verify tier. This is your main steering wheel: approve, adjust the design, or redirect. *Mid-*milestone, it keeps going on its own.
 - **Shift boundaries** — when a shift's budget winds down, the loop authors `HANDOFF.md` and stops cleanly; you (or a headless nightly run) start the next shift, which reads the handoff first and resumes exactly where the last one left off. The shift is the unit of "one sitting."
 - **Forks and blockers** — anything irreversible or genuinely ambiguous gets one focused question.
 

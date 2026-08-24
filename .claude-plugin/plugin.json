@@ -2,7 +2,7 @@
   "name": "loopwright",
   "displayName": "Loopwright",
   "version": "3.2.0",
-  "description": "Scaffold a complete, drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state. Use for autonomous/agentic project setup, a self-driving build loop, or a multi-agent PM-orchestrated .claude harness.",
+  "description": "Scaffold a complete, drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state. Use for autonomous/agentic project setup, a self-driving build loop, or a multi-agent PM-orchestrated .claude harness — greenfield (/loopwright:new) or added to an existing repo (/loopwright:adopt, additive --merge install).",
   "author": {
     "name": "Ofek Moalem"
   },

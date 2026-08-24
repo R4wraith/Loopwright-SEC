@@ -1,0 +1,90 @@
+# loopwright-gate — the headless verify tier for delivery.mode=pr.
+# Install: copy to .github/workflows/loopwright-gate.yml (scripts/new-harness.sh does this
+# when .github/workflows/ has no file of that name). Runs on every PR: the harness's own
+# self-test, the FINDINGS milestone gate, an added-lines secret sweep, the project's fast
+# checks, and the test suite. The optional `review` job runs the read-only reviewer
+# headlessly (`claude -p` via the official action) with --max-turns, a scoped
+# --allowedTools, and a job timeout — opt in with the repo variable LOOPWRIGHT_AI_REVIEW=true
+# and the secret ANTHROPIC_API_KEY. Fork PRs get no secrets, so the review job is skipped there.
+name: loopwright-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: loopwright-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Harness self-test (hooks)
+        run: |
+          set -e
+          node .claude/hooks/guard.mjs --selftest | tail -n 1
+          # directory mode is unreliable on some node builds — expand the glob explicitly
+          node --test .claude/hooks/*.test.mjs
+
+      - name: Findings gate (no open blocker/high)
+        run: bash .claude/scripts/check-gate.sh
+
+      - name: Secret sweep (lines added vs base)
+        run: |
+          set -eo pipefail
+          git fetch -q origin "${{ github.base_ref }}"
+          git diff -U0 "origin/${{ github.base_ref }}...HEAD" -- . ':(exclude).claude/hooks' \
+            | node .claude/hooks/secret-scan.mjs --diff
+
+      - name: Project checks (fast — no network)
+        run: bash .claude/scripts/check.sh --fast
+
+      - name: Tests
+        run: bash .claude/scripts/run-tests.sh
+
+      - name: Evidence (what the harness knows about this PR)
+        if: always()
+        run: bash .claude/scripts/pr-evidence.sh --print
+
+  review:
+    # Read-only reviewer, headless. Opt-in: repo variable LOOPWRIGHT_AI_REVIEW=true.
+    # Never runs on drafts (the agent opens drafts; the human marks ready) or on forks.
+    needs: gate
+    if: >-
+      vars.LOOPWRIGHT_AI_REVIEW == 'true' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You are the read-only reviewer defined in .claude/agents/reviewer.md — read it first, then
+            review this pull request's diff against it (git diff origin/${{ github.base_ref }}...HEAD).
+            Do not edit files. Post ONE concise PR comment: go/no-go, then each material issue as an
+            F# row (file, line, problem, fix, severity). Nothing to report → say so in one line.
+          claude_args: >-
+            --max-turns 5
+            --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *),Bash(bash .claude/scripts/check.sh --fast),mcp__github_comment__create_comment"

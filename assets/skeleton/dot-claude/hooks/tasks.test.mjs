@@ -222,3 +222,28 @@ test('emptyBoard serializes to a parseable board with the archive section', () =
   assert.ok(md.includes('## Done (archive)'));
   assert.equal(serializeBoard(board), md, 'idempotent');
 });
+
+// ---------------------------------------------------------------------------
+// G5: collision-free journal ids
+// ---------------------------------------------------------------------------
+import { mintId, idPattern, ID_PREFIXES } from './tasks.mjs';
+
+test('mintId: F-/L-/D-<yyyymmdd>-<4hex>, deterministic when the hex is given, random otherwise', () => {
+  const day = Date.UTC(2026, 7, 24, 12, 0, 0) / 1000;
+  assert.equal(mintId('F', day, 'a3f9'), 'F-20260824-a3f9');
+  assert.equal(mintId('L', day, '0000'), 'L-20260824-0000');
+  assert.match(mintId('D', day), /^D-20260824-[0-9a-f]{4}$/);
+  const ids = new Set(Array.from({ length: 50 }, () => mintId('F', day)));
+  assert.ok(ids.size > 45, 'random suffixes — two operators minting the same day do not collide');
+  assert.throws(() => mintId('T', day), /prefix/);
+  assert.deepEqual([...ID_PREFIXES], ['F', 'L', 'D']);
+});
+
+test('idPattern matches legacy sequential ids AND collision-free ids, nothing else', () => {
+  const re = new RegExp(`^${idPattern('F')}$`);
+  assert.ok(re.test('F7'));
+  assert.ok(re.test('F-20260824-a3f9'));
+  assert.ok(!re.test('F-2026-a3f9'));
+  assert.ok(!re.test('L-20260824-a3f9'));
+  assert.ok(!re.test('F-20260824-A3F9'), 'lowercase hex only — the row grammar stays deterministic');
+});

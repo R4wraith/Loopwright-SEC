@@ -1,0 +1,9 @@
+# flaky-tests.txt — quarantined tests (one substring/name per line; # comments ignored).
+# run-tests.sh: when a run fails and its output mentions a listed test, the run is retried ONCE.
+#   retry green            -> tests: PASS + a `low`/`flaky` row appended to FINDINGS.md
+#   retry red, ONLY listed -> tests: PASS (quarantined) + the same row — a quarantined test
+#                             never fails a gate by itself
+#   retry red, others too  -> tests: FAIL (real failure)
+# Unlisted failures are never retried. Fix or delete the test, then remove the line here.
+# Match is a case-sensitive substring of the runner's failure lines (e.g. `login redirects`,
+# `tests/test_ws.py::test_reconnect`, `TestFlakyUpload`).

@@ -57,7 +57,8 @@ test('appendEvent → readLedger round-trip: envelope shape, ts format, no seq f
     appendEvent(p, { ...ENV, shift: null }, 'session_started', { source: 'startup' });
     const events = readLedger(p);
     assert.equal(events.length, 3);
-    assert.deepEqual(Object.keys(events[0]), ['ts', 'run', 'shift', 'session', 'actor', 'event', 'data']);
+    assert.deepEqual(Object.keys(events[0]), ['ts', 'run', 'shift', 'session', 'actor', 'branch', 'event', 'data']);
+    assert.equal(events[0].branch, null, 'G13: branch rides the envelope (null when the writer had none)');
     assert.match(events[0].ts, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
     assert.equal(events[1].event, 'iteration');
     assert.deepEqual(events[1].data, { n: 1, active_seconds: 12 });
@@ -338,4 +339,39 @@ test('no stray files: appendEvent writes exactly the ledger file', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// G13: branch on the envelope; replay keeps one open shift PER BRANCH
+// ---------------------------------------------------------------------------
+test('replay: a shift_started on ANOTHER branch parks the open shift instead of closing it; each branch closes its own', () => {
+  const ev = (ts, event, data, shift, branch) => ({ ts, run: 'r-x', shift, session: 's', actor: 'a', branch, event, data });
+  // The union-merged order two teammates' ledgers land in:
+  const events = [
+    ev('2026-08-24T08:00:00Z', 'shift_started', { seq: 1, operator: 'ann', mode: 'interactive', budget: {}, implicit: false }, 's-feat-a-001', 'feat/a'),
+    ev('2026-08-24T08:10:00Z', 'shift_started', { seq: 1, operator: 'bob', mode: 'interactive', budget: {}, implicit: false }, 's-feat-b-001', 'feat/b'),
+    ev('2026-08-24T09:00:00Z', 'iteration', { n: 4, active_seconds: 100 }, 's-feat-b-001', 'feat/b'),
+    ev('2026-08-24T10:00:00Z', 'shift_ended', { reason: 'manual', iterations: 7, active_seconds: 700, commits: 1 }, 's-feat-a-001', 'feat/a'),
+  ];
+  const rep = replay(events);
+  assert.equal(rep.open_shift.id, 's-feat-b-001', "bob's shift stays open");
+  assert.equal(rep.open_shift.branch, 'feat/b');
+  assert.equal(rep.open_shift.iteration, 4);
+  assert.deepEqual(Object.keys(rep.parked_shifts), [], "ann's parked shift was closed by her own shift_ended");
+  assert.equal(rep.shift_history.length, 1);
+  assert.equal(rep.shift_history[0].shift, 's-feat-a-001');
+  assert.equal(rep.shift_history[0].reason, 'manual', 'closed with HER reason, not the defensive "unknown"');
+  assert.equal(rep.run_totals.iterations, 7);
+});
+
+test('replay: same-branch (or branch-less) successor still closes the predecessor defensively; shift_starts counts duplicate ids', () => {
+  const ev = (ts, event, data, shift, branch = null) => ({ ts, run: 'r-x', shift, session: 's', actor: 'a', branch, event, data });
+  const rep = replay([
+    ev('2026-08-24T08:00:00Z', 'shift_started', { seq: 2, operator: 'ann', mode: 'interactive', budget: {}, implicit: false }, 's-002'),
+    ev('2026-08-24T08:10:00Z', 'shift_started', { seq: 2, operator: 'bob', mode: 'interactive', budget: {}, implicit: false }, 's-002'),
+  ]);
+  assert.equal(rep.open_shift.operator, 'bob');
+  assert.equal(rep.shift_history.length, 1, 'legacy behaviour kept: torn shift_ended ⇒ defensive close');
+  assert.equal(rep.shift_history[0].reason, 'unknown');
+  assert.equal(rep.shift_starts['s-002'].length, 2, 'the pre-G13 collision is visible to --doctor');
 });

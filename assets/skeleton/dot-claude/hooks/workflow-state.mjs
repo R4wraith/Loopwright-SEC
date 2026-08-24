@@ -19,10 +19,16 @@
 // loop-state.readState (which imports child_process for git fallbacks and would
 // replay the ledger on a missing file — too heavy for every turn).
 //
+// Inert outside a live shift (G4 / T0 quick): when loop.json shows no open shift
+// (none started, or the last one ended) and this session has no claimed task,
+// the hook prints NOTHING — Claude Code works normally, only guard + secret-scan
+// stay on. A corrupt loop.json still degrades visibly (rung 5) because inside a
+// running shift silence would hide a real fault.
+//
 // Fail mode: fail-open. Malformed stdin, unreadable files, or any throw ⇒
-// exit 0; inside a harness project the degrade is never silent (header still
-// injected per §3.4 rungs 2–5); outside one (no .claude/STATE.md) it is a
-// silent no-op. Greppable stderr prefix: `workflow-state:`.
+// exit 0; inside a live shift the degrade is never silent (header still
+// injected per §3.4 rungs 2–5); outside one (no .claude/STATE.md, or no live
+// shift) it is a silent no-op. Greppable stderr prefix: `workflow-state:`.
 
 import { readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +48,12 @@ export const PSEUDO_STATUSES = Object.freeze(['winddown', 'gate_pending', 'no_ta
 
 /** last_seen_at refresh throttle (§3.4 R20): skip the write when fresher than this. */
 export const LAST_SEEN_THROTTLE_SEC = 300;
+
+/** A shift is live when loop.json names one that has not ended. Outside a live
+ * shift the harness is inert (G4). Same predicate as loop-state's `openLive`. */
+export function shiftLive(state) {
+  return !!state && typeof state === 'object' && !!state.shift_id && state.shift_ended !== true;
+}
 
 /** parseWorkflowStates(md) → { status: body } (statuses lowercased; body verbatim,
  * first occurrence wins). Never throws; non-string ⇒ {}. */
@@ -278,11 +290,6 @@ function main() {
       }
     }
 
-    const board = tasksRaw === null ? null : parseBoard(tasksRaw);
-    if (board && board.error) {
-      process.stderr.write(`workflow-state: TASKS.md degraded parse (${board.error})\n`);
-    }
-
     let pointer = null; // §3.4 rung 4: missing file / no session_id ⇒ rungs 3–4
     if (pointerRaw !== null) {
       try {
@@ -291,6 +298,21 @@ function main() {
       } catch {
         /* corrupt pointer — resolution continues without it */
       }
+    }
+
+    // G4 inert gate: no live shift, no claimed task in THIS session, and loop.json
+    // not corrupt ⇒ print nothing. `/shift start` (or /start) is what turns the
+    // per-turn contract on.
+    const corruptLoop = loopRaw !== null && state === null;
+    if (!shiftLive(state) && !corruptLoop && !(pointer && pointer.active_task)) {
+      process.stderr.write('workflow-state: no live shift — inert (T0 quick mode; /shift start turns the loop on)\n');
+      process.exit(0);
+      return;
+    }
+
+    const board = tasksRaw === null ? null : parseBoard(tasksRaw);
+    if (board && board.error) {
+      process.stderr.write(`workflow-state: TASKS.md degraded parse (${board.error})\n`);
     }
 
     const resolved = resolveStatus({ state, pointer, board });

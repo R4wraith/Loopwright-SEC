@@ -1,0 +1,8 @@
+# Loopwright: append-only files merge by union so parallel branches never conflict on the tail.
+# IDs in these files are minted collision-free (F-/L-/D-<yyyymmdd>-<4hex>) so a union never doubles an ID.
+ledger/events.jsonl merge=union
+ledger/archive/*.jsonl merge=union
+PROGRESS.md merge=union
+LEARNINGS.md merge=union
+FINDINGS.md merge=union
+DECISIONS.md merge=union

@@ -1,23 +1,25 @@
-# HANDOFF
+# HANDOFF (pointer — the live file is per operator)
 
-_No shift has ended yet — this is the shipped placeholder. It is UNSTAMPED, so any writer may
-overwrite it. Wind-down (WORKFLOW.md `[workflow-state:winddown]`) authors this file in full using the
-template below, then runs `node .claude/hooks/loop-state.mjs --record-handoff --kind authored`
-followed by `--end-shift --reason <r>`. `--record-handoff` refuses if this file is missing._
+_The handoff you read and write is **`.claude/.runtime/handoff/<operator>.md`** (git-ignored, one per
+operator; `node .claude/hooks/loop-state.mjs --status` prints the exact path). This tracked file is only the
+template + pointer and is never rewritten by the harness — four operators on four branches used to overwrite
+one shared HANDOFF.md and conflict on every merge. `.runtime/` does not travel through git: to hand a shift
+to a DIFFERENT operator or machine, paste your handoff body into the PR description or PROGRESS.md's tail._
 
-> **How this file is used.** One HANDOFF per shift — it is the baton the next operator (human or the
-> next session) reads FIRST at orient. Overwrite it each shift. The header + stamp line grammar below
-> is parsed by `loop-state.mjs` (`parseHandoffStamp`) — keep it byte-exact when you author. A
-> mechanical auto-checkpoint / crash-backfill uses the same section skeleton, so authored and
-> mechanical handoffs read identically.
+> **How the live file is used.** One handoff per shift — the baton the next session of this operator reads
+> FIRST at orient. Wind-down (WORKFLOW.md `[workflow-state:winddown]`) authors it in full using the template
+> below, then runs `node .claude/hooks/loop-state.mjs --record-handoff --kind authored` followed by
+> `--end-shift --reason <r>`. `--record-handoff` refuses if the file is missing. The header + stamp line
+> grammar is parsed by `loop-state.mjs` (`parseHandoffStamp`) — keep it byte-exact. A mechanical
+> auto-checkpoint / crash-backfill uses the same skeleton, so authored and mechanical handoffs read identically.
 
 ---
 
-## Authoring template (fill in-place, keep the headings)
+## Authoring template (write it to the live path, keep the headings)
 
-`# HANDOFF — shift s-NNN`
+`# HANDOFF — shift s-<branch>-NNN`
 `_Written: {{ISO8601}} · operator: {{OPERATOR}} · kind: authored · shift-open: no_`
-`**Run:** {{RUN_ID}} · **Shift:** s-NNN ({{STARTED_ISO}} → {{ENDED_ISO}}) · **End reason:** {{budget_iterations|budget_time|run_budget|milestone_gate|manual}}`
+`**Run:** {{RUN_ID}} · **Shift:** s-<branch>-NNN ({{STARTED_ISO}} → {{ENDED_ISO}}) · **End reason:** {{budget_iterations|budget_time|run_budget|milestone_gate|manual}}`
 
 ## What shipped
 - {{commit-sha}} — {{one-line subject}}  <!-- one bullet per slice_committed this shift; "(no commits recorded this shift)" if none -->
@@ -27,7 +29,7 @@ followed by `--end-shift --reason <r>`. `--record-handoff` refuses if this file 
 **Uncommitted:** clean <!-- or a short `git status --porcelain` digest so the next shift knows what is parked -->
 
 ## Open findings (blocker/high)
-- {{F# — one line}} <!-- from FINDINGS.md; "(none)" if clear -->
+- {{F-id — one line}} <!-- from FINDINGS.md; "(none)" if clear -->
 
 ## Budget
 - Shift: {{iter/max · active-sec/max}}

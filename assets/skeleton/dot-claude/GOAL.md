@@ -5,6 +5,9 @@ Build a working, well-made, {{TESTABLE_HOW}} {{PROJECT_NAME}} per `.claude/DESIG
 - {{KEY_BUILD_POINTS}}.
 
 Simple over clever. Don't fake progress — make something actually worth running.
+<!-- Adopt mode (existing repo): mission = "Land the agreed backlog in <repo> without regressions";
+no keystone bullet; success criteria = "backlog items <X..Y> merged with CI green" plus
+"no new blocker/high in FINDINGS.md"; non-goals = whatever the team said is out of scope. -->
 
 ## Success criteria (the finish line — immutable)
 The project is **done** when *all* of these objectively hold. The loop checks this at every milestone

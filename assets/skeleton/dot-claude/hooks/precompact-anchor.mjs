@@ -2,11 +2,13 @@
 // v3 precompact-anchor.mjs — PreCompact hook (v2 F17 logic carried, plus the v3
 // shift/budget snapshot + ledger duty).
 //
-// Before context is squeezed, snapshot the current scope/intent into a stable
-// `## Compaction anchor` heading in the git-tracked STATE.md — not into a hook-private
-// file, so it survives compaction without depending on a post-compaction event.
-// session-orient.mjs (SessionStart, source=compact) reads this block back out and
-// re-injects it as additionalContext.
+// Before context is squeezed, snapshot the current scope/intent into
+// `.claude/.runtime/anchor.md` (per-machine, git-ignored — G5: the anchor used to be
+// rewritten into the git-tracked STATE.md on every compaction on every dev's machine,
+// a merge-conflict magnet). The file is durable on disk, so it survives compaction
+// without depending on a post-compaction event. session-orient.mjs (SessionStart,
+// source=compact) reads it back and re-injects it as additionalContext. STATE.md is
+// READ (Now/Next lines) and never written by this hook.
 //
 // v3 changes:
 //   - readState is the 4-arg v3 signature (loopPath, ledgerPath, config, now) so a
@@ -124,6 +126,10 @@ function loopJsonPath() {
   return process.env.LOOPWRIGHT_LOOP_JSON || path.join(claudeDir(), 'loop.json');
 }
 
+function anchorMdPath() {
+  return process.env.LOOPWRIGHT_ANCHOR_MD || path.join(process.env.LOOPWRIGHT_RUNTIME_DIR || path.join(claudeDir(), '.runtime'), 'anchor.md');
+}
+
 function configPath() {
   return process.env.LOOPWRIGHT_LOOP_CONFIG || path.join(here(), 'loop-config.json');
 }
@@ -195,16 +201,18 @@ function main() {
       timestamp: new Date().toISOString(),
     });
 
-    const updated = upsertSection(stateMdText, 'Compaction anchor', block);
-    // Atomic temp+rename — STATE.md is the durable git-tracked truth the whole design
-    // leans on; it deserves crash-safety, doubly so because PreCompact runs exactly when
-    // the process is under memory pressure.
-    atomicWriteFileSync(stateMdPath(), updated);
+    // The anchor file is exactly one `## Compaction anchor` section (upsertSection keeps
+    // a re-run idempotent even if something else wrote there). Atomic temp+rename —
+    // PreCompact runs exactly when the process is under memory pressure.
+    let existing = '';
+    try { existing = readFileSync(anchorMdPath(), 'utf8'); } catch { /* first compaction */ }
+    atomicWriteFileSync(anchorMdPath(), upsertSection(existing, 'Compaction anchor', block));
 
     // Audit breadcrumb AFTER the durable write (see the header note on ordering).
     // Fail-soft: a ledger hiccup must never block compaction.
+    // Fail-soft: a ledger hiccup must never block compaction.
     try {
-      const envelope = { run: state.run_id, shift: state.shift_id, session: sid, actor: 'hook:precompact-anchor' };
+      const envelope = { run: state.run_id, shift: state.shift_id, session: sid, actor: 'hook:precompact-anchor', branch: state.branch ?? null };
       appendEvent(ledgerPath(), envelope, 'compaction_anchor_written', {
         shift: state.shift_id,
         findings: openFindingIds.length,

@@ -7,9 +7,10 @@
 // for any other source — safe even if the matcher over-fires on every session start.
 //
 // Re-injects, as `additionalContext`:
-//   1. the HANDOFF.md pointer — v3's PRIMARY orient anchor (WORKFLOW.md step 5: "read
-//      HANDOFF.md FIRST"). Parsed via loop-state's HANDOFF stamp grammar.
-//   2. the STATE.md `## Compaction anchor` (written by precompact-anchor.mjs).
+//   1. the handoff pointer — v3's PRIMARY orient anchor (WORKFLOW.md step 5: "read the
+//      handoff FIRST"). G5: the handoff is per operator at .runtime/handoff/<operator>.md
+//      (loop-state handoffPathFor); parsed via loop-state's HANDOFF stamp grammar.
+//   2. the `## Compaction anchor` in .runtime/anchor.md (written by precompact-anchor.mjs).
 //   3. open blocker/high FINDINGS.
 //   4. a shift + budget status summary.
 // so the post-compaction turn resumes on-scope + on-budget instead of drifting.
@@ -31,6 +32,9 @@ import {
   effectiveBudget,
   elapsedWallClockSec,
   parseHandoffStamp,
+  resolvePaths,
+  handoffPathFor,
+  resolveOperator,
   nowSec,
 } from './loop-state.mjs';
 import { extractOpenBlockerHighIds } from './precompact-anchor.mjs';
@@ -88,8 +92,8 @@ export function buildOrientContext({ handoffPointer, anchorBlock, openFindingIds
     '## HANDOFF pointer (v3 primary orient anchor)',
     handoffPointer || '(no HANDOFF.md found — orient from STATE.md/TASKS.md instead)',
     '',
-    '## Compaction anchor (from STATE.md)',
-    anchorBlock || '(no compaction anchor found — STATE.md may predate the anchor, or this is the first compaction)',
+    '## Compaction anchor (from .runtime/anchor.md)',
+    anchorBlock || '(no compaction anchor found — this is the first compaction, or .runtime/ was cleared)',
     '',
     `## Open blocker/high findings: ${findingsText}`,
     '',
@@ -117,8 +121,13 @@ function findingsMdPath() {
   return process.env.LOOPWRIGHT_FINDINGS_MD || path.join(claudeDir(), 'FINDINGS.md');
 }
 
-function handoffMdPath() {
-  return process.env.LOOPWRIGHT_HANDOFF_MD || path.join(claudeDir(), 'HANDOFF.md');
+function handoffMdPath(state) {
+  const paths = resolvePaths();
+  return handoffPathFor(paths, (state && state.operator) || resolveOperator({ projectDir: paths.projectDir }));
+}
+
+function anchorMdPath() {
+  return process.env.LOOPWRIGHT_ANCHOR_MD || path.join(process.env.LOOPWRIGHT_RUNTIME_DIR || path.join(claudeDir(), '.runtime'), 'anchor.md');
 }
 
 function loopJsonPath() {
@@ -177,13 +186,13 @@ function main() {
   }
 
   try {
-    const stateMdText = readFileSoft(stateMdPath());
+    const anchorText = readFileSoft(anchorMdPath());
     const findingsMdText = readFileSoft(findingsMdPath());
-    const handoffText = readFileSoft(handoffMdPath());
 
     const now = nowSec();
     const config = loadConfig(configPath());
     const state = readState(loopJsonPath(), ledgerPath(), config, now);
+    const handoffText = readFileSoft(handoffMdPath(state));
     const eff = effectiveBudget(config, state);
 
     const active = state.active_seconds || 0;
@@ -195,7 +204,7 @@ function main() {
 
     const context = buildOrientContext({
       handoffPointer: buildHandoffPointer(handoffText),
-      anchorBlock: extractSection(stateMdText, 'Compaction anchor'),
+      anchorBlock: extractSection(anchorText, 'Compaction anchor'),
       openFindingIds: extractOpenBlockerHighIds(findingsMdText),
       budgetSummary,
     });

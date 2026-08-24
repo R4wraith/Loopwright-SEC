@@ -19,6 +19,7 @@ import {
   resolveStatus,
   buildHeader,
   buildTaskLine,
+  shiftLive,
   PSEUDO_STATUSES,
   WORKFLOW_BLOCK_RE,
 } from './workflow-state.mjs';
@@ -414,15 +415,69 @@ test('rung 5: loop.json corrupt → header shows shift: (unknown), pseudo skippe
   }
 });
 
-test('rung 5b: loop.json missing entirely → still injects (header unknown, TASKS.md alone)', () => {
+test('rung 5b: loop.json missing entirely and no claimed task → INERT (G4: nothing to resume, nothing injected)', () => {
   const { dir, env } = sandbox({ tasksMd: boardMd([{ id: 'T1', status: 'queued' }]) });
   try {
-    const ctx = injectedContext(runHook(env, PROMPT(), dir).stdout);
-    assert.match(ctx, /shift: \(unknown\)/);
-    assert.match(ctx, /candidates: T1 \(queued\)/);
+    const res = runHook(env, PROMPT(), dir);
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), '', 'checklist #2: zero harness text without a live shift');
+    assert.match(res.stderr, /workflow-state: no live shift — inert/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('rung 5c: loop.json missing but THIS session claimed a task → still injects (header unknown)', () => {
+  const { dir, env } = sandbox({
+    tasksMd: boardMd([{ id: 'T14', status: 'in_progress', next_step: 'b' }]),
+    sessions: { 'sid-1': { session_id: 'sid-1', active_task: 'T14', last_seen_at: 0 } },
+  });
+  try {
+    const ctx = injectedContext(runHook(env, PROMPT('sid-1'), dir).stdout);
+    assert.match(ctx, /shift: \(unknown\)/);
+    assert.match(ctx, /Task T14 \(in_progress\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G4 — inert outside a live shift (fitness checklist #1/#2)
+// ---------------------------------------------------------------------------
+
+test('inert: loop.json with no shift ever opened → exit 0, EMPTY stdout, even with a busy board', () => {
+  const { dir, env } = sandbox({
+    tasksMd: boardMd([{ id: 'T1', status: 'queued' }, { id: 'T2', status: 'in_progress' }]),
+    loop: loopJson({ shift_id: null, shift_seq: 0, shift_ended: false, run_totals: { shifts: 0, iterations: 0, active_seconds: 0 } }),
+  });
+  try {
+    const res = runHook(env, PROMPT(), dir);
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inert: shift ended (after --end-shift) → EMPTY stdout; a corrupt loop.json still degrades visibly', () => {
+  const ended = sandbox({ tasksMd: boardMd([{ id: 'T2', status: 'in_progress' }]), loop: loopJson({ shift_ended: true }) });
+  const corrupt = sandbox({ tasksMd: boardMd([{ id: 'T2', status: 'in_progress' }]), loop: '{ nope' });
+  try {
+    const r1 = runHook(ended.env, PROMPT(), ended.dir);
+    assert.equal(r1.stdout.trim(), '', 'ended shift ⇒ inert');
+    const r2 = runHook(corrupt.env, PROMPT(), corrupt.dir);
+    assert.match(injectedContext(r2.stdout), /shift: \(unknown\)/, 'corrupt loop.json is never silent');
+  } finally {
+    rmSync(ended.dir, { recursive: true, force: true });
+    rmSync(corrupt.dir, { recursive: true, force: true });
+  }
+});
+
+test('shiftLive: live only when shift_id set and shift_ended !== true', () => {
+  assert.equal(shiftLive(loopJson()), true);
+  assert.equal(shiftLive(loopJson({ shift_ended: true })), false);
+  assert.equal(shiftLive(loopJson({ shift_id: null })), false);
+  assert.equal(shiftLive(null), false);
 });
 
 // ---------------------------------------------------------------------------

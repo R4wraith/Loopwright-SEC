@@ -10,9 +10,9 @@ a `.claude/FINDINGS.md` `F#` (`codemap-drift`) — verified against reality, not
 ## Modules
 
 Coarse index: one row per module/package with a real boundary. Seeded from `.claude/DESIGN.md`'s
-components at scaffold time — replace the template row below with one row per real component (add
-more rows as needed, delete it if there's nothing to seed yet); kept current by the component-owner
-of each module.
+components at scaffold time — or, in adopt mode, from the code tree itself (workspace packages,
+top-level `src/*` dirs, `go.mod`/`Cargo.toml` members; `/loopwright:adopt` derives it). Replace the
+template row below with one row per real component; kept current by the component-owner of each module.
 
 Example row (delete once real modules exist):
 `| detection | src/detect/ | scores inbound events | normalizer, rules |`

@@ -25,7 +25,7 @@ input, `subprocess`, deserialize, auth, crypto, secrets, network).
    per-slice; full at milestone) and read its output (semgrep/audit/secret sweep) as evidence,
    not as the whole review; if it's missing, sweep the diff for these categories yourself, run
    any scanners the project has natively, and note the substitution in your report.
-2. **Adjudicate the threat model.** For each open `threat-modeler` row touching this code:
+2. **Adjudicate the threat model** (only when `threat-modeler` ran — it is opt-in via `loop-config.json` `verify.extra_agents`; otherwise do your own quick STRIDE pass on the trust boundaries first). For each open `threat-modeler` row touching this code:
    **confirm** (keep or raise severity, citing the concrete evidence in the diff), **refute**
    (report `wontfix` with a one-line reason), or **accept-with-rationale** (report `accepted`
    only when the PM/owner has consciously decided to ship the risk — log the rationale in the
@@ -35,7 +35,7 @@ input, `subprocess`, deserialize, auth, crypto, secrets, network).
 
 ## Output contract
 
-`| F# | sev | type | status | mitigation | verified | source=appsec-reviewer |` — severities,
+`| F-<yyyymmdd>-<4hex> | sev | type | status | mitigation | verified | source=appsec-reviewer |` (id: `loop-state.mjs --new-id F`) — severities,
 statuses, and the milestone gate are defined in `.claude/FINDINGS.md`'s header. Only
 `blocker`/`high` arm the fix loop; `med`/`low`/`nit` ride along logged. `wontfix` never clears
 the gate for a `blocker`/`high` — only `verified`/`closed`/`accepted`-with-rationale does.

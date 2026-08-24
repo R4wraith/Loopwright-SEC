@@ -12,11 +12,25 @@
 // guard.mjs's PreToolUse check; this hook is the after-the-fact net for Edit/Write/
 // MultiEdit, which guard.mjs cannot see.
 //
-// `--stdin` mode (used by githooks/pre-commit): scan raw text from stdin instead of a
-// hook JSON payload. Exit 1 on hits (rule name + line number only, never the secret),
-// 0 clean, 2 on a missing/unreadable pattern file — so the commit gate fails closed.
+// `--stdin` mode: scan raw text from stdin instead of a hook JSON payload. Exit 1 on
+// hits (rule name + line number only, never the secret), 0 clean, 2 on a missing/
+// unreadable pattern file — so a gate built on it fails closed.
+// `--diff` mode (githooks/pre-commit, scripts/check.sh, ci/loopwright-gate.yml): stdin is
+// a unified diff (`git diff -U0`); only ADDED lines are scanned, attributed to their file so
+// the path exclusions + allowlist below apply per file. Same exit codes as --stdin.
+// `--baseline [--dry-run]`: scan every tracked file (brownfield adoption) and append the
+// files that hit to secret-allowlist.txt so an existing repo starts green without editing
+// product code (G6). Prints file:line + rule, never the secret.
+//
+// Default exclusions (G6 — legitimate secret-shaped files that are NOT leaks):
+//   file-level: `.env*`, `*.example`, `**/fixtures/**`, `**/__snapshots__/**`
+//   rule-level: JWT_TOKEN + QUOTED_KEY_TOKEN_PASSWORD are skipped in `*.test.*`, `*.spec.*`
+//               and `**/__tests__/**` (a test's quoted dummy password literal is a fixture).
+// `.env` is git-ignored by every sane repo and is SUPPOSED to hold secrets; the guard's
+// PreToolUse redirection check still catches `echo KEY=... > .env` written by the agent.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -43,6 +57,29 @@ export function isAllowlisted(filePath, allowlist) {
   return allowlist.some((entry) => norm.endsWith(String(entry).replace(/\\/g, '/')));
 }
 
+const FILE_EXCLUDES = [
+  (b, n) => b.startsWith('.env'),          // .env, .env.local, .env.production …
+  (b, n) => b.endsWith('.example'),        // .env.example, config.yaml.example
+  (b, n) => /\/fixtures\//.test(n),
+  (b, n) => /\/__snapshots__\//.test(n),
+];
+const TEST_FILE_RE = /(\.(test|spec)\.[^/]+$)|\/__tests__\//;
+/** Rules that fire on realistic test fixtures — skipped in test files only. */
+export const TEST_SCOPED_RULES = new Set(['JWT_TOKEN', 'QUOTED_KEY_TOKEN_PASSWORD']);
+
+/** True if the default file-level exclusions cover `filePath` (G6). */
+export function isExcludedPath(filePath) {
+  const norm = '/' + String(filePath).replace(/\\/g, '/').replace(/^\/+/, '');
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  return FILE_EXCLUDES.some((f) => f(base, norm));
+}
+
+/** The subset of `patterns` that applies to `filePath` (test files drop TEST_SCOPED_RULES). */
+export function rulesFor(filePath, patterns) {
+  if (!filePath || !TEST_FILE_RE.test(String(filePath).replace(/\\/g, '/'))) return patterns;
+  return patterns.filter((p) => !TEST_SCOPED_RULES.has(p.name));
+}
+
 /** Scan an array of text lines against `patterns` (from loadPatterns). Returns hits:
  * { line, rule } — never the matched text (F36). Lines carrying the inline
  * `# pragma: allowlist secret` marker are individually suppressed. */
@@ -65,14 +102,48 @@ export function scanLines(lines, patterns) {
  * hits: { file, line, rule } — never the matched text (F36). `allowlist` is a list of
  * file paths/suffixes whose findings are fully suppressed (fixtures). */
 export function scanFile(filePath, patterns, allowlist = []) {
-  if (isAllowlisted(filePath, allowlist)) return [];
+  if (isExcludedPath(filePath) || isAllowlisted(filePath, allowlist)) return [];
   let content;
   try {
     content = readFileSync(filePath, 'utf8');
   } catch {
     return [];
   }
-  return scanLines(content.split('\n'), patterns).map((h) => ({ file: filePath, ...h }));
+  return scanLines(content.split('\n'), rulesFor(filePath, patterns)).map((h) => ({ file: filePath, ...h }));
+}
+
+/** Parse a unified diff into { file → [added lines] }. Files are taken from `+++ b/<path>`
+ * (`+++ /dev/null` = deletion, skipped); a `--- ` header line is never an added line. */
+export function addedLinesByFile(diffText) {
+  const out = new Map();
+  let cur = null;
+  for (const raw of diffText.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (line.startsWith('+++ ')) {
+      let f = line.slice(4).trim();
+      if (f.startsWith('"') && f.endsWith('"')) f = f.slice(1, -1);
+      if (f === '/dev/null') { cur = null; continue; }
+      if (f.startsWith('b/')) f = f.slice(2);
+      cur = f;
+      if (!out.has(cur)) out.set(cur, []);
+      continue;
+    }
+    if (line.startsWith('--- ') || line.startsWith('diff ') || line.startsWith('@@')) continue;
+    if (cur !== null && line.startsWith('+')) out.get(cur).push(line.slice(1));
+  }
+  return out;
+}
+
+/** Scan a unified diff's added lines, per file, with exclusions + allowlist + test-scoped
+ * rules applied exactly as scanFile does. Hits: { file, line (nth added line of that file),
+ * rule }. */
+export function scanDiff(diffText, patterns, allowlist = []) {
+  const hits = [];
+  for (const [file, lines] of addedLinesByFile(diffText)) {
+    if (isExcludedPath(file) || isAllowlisted(file, allowlist)) continue;
+    for (const h of scanLines(lines, rulesFor(file, patterns))) hits.push({ file, ...h });
+  }
+  return hits;
 }
 
 function readStdinSync() {
@@ -107,8 +178,80 @@ function mainStdin() {
   process.exit(1);
 }
 
+function loadEngine() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const patternsPath = path.join(here, 'secret-patterns.txt');
+  const allowlistPath = path.join(here, 'secret-allowlist.txt');
+  let patterns;
+  try {
+    patterns = loadPatterns(patternsPath);
+  } catch (e) {
+    loudError(`secret-patterns.txt missing or unreadable at ${patternsPath} — input was NOT scanned: ${e.message}`);
+    return null;
+  }
+  return { here, patterns, allowlistPath, allowlist: loadAllowlist(allowlistPath) };
+}
+
+/** `--diff` mode: unified diff on stdin; only added lines, attributed per file. */
+function mainDiff() {
+  const eng = loadEngine();
+  if (!eng) return;
+  const hits = scanDiff(readStdinSync(), eng.patterns, eng.allowlist);
+  if (hits.length === 0) process.exit(0);
+  const lines = hits.map((h) => `  ${h.file} (added line ${h.line}) — rule '${h.rule}'`).join('\n');
+  process.stderr.write(`secret-scan: possible secret(s) in added lines:\n${lines}\n` +
+    `If intentional: add "# pragma: allowlist secret" on the line, or list the file in .claude/hooks/secret-allowlist.txt.\n`);
+  process.exit(1);
+}
+
+/** `--baseline`: scan every tracked file outside .claude/hooks and append the hitting
+ * files to secret-allowlist.txt (brownfield adoption). `--dry-run` only prints. Exit 0
+ * always (this is an install step, not a gate); 2 if patterns can't load. */
+function mainBaseline() {
+  const eng = loadEngine();
+  if (!eng) return;
+  const cwd = process.env.LOOPWRIGHT_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  let files;
+  try {
+    files = execFileSync('git', ['ls-files', '-z', '--', '.', ':(exclude).claude/hooks'], { cwd, encoding: 'utf8', maxBuffer: 1 << 26 })
+      .split('\0').filter(Boolean);
+  } catch {
+    process.stderr.write('secret-scan --baseline: not a git repo (or git missing) — nothing to baseline\n');
+    process.exit(0);
+  }
+  const hitFiles = new Map();
+  for (const f of files) {
+    const abs = path.join(cwd, f);
+    let st;
+    try { st = statSync(abs); } catch { continue; }
+    if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+    const hits = scanFile(abs, eng.patterns, eng.allowlist).map((h) => ({ ...h, file: f }));
+    if (hits.length) hitFiles.set(f, hits);
+  }
+  if (hitFiles.size === 0) {
+    process.stdout.write('secret-scan --baseline: 0 files hit — allowlist unchanged\n');
+    process.exit(0);
+  }
+  for (const [f, hits] of hitFiles) {
+    for (const h of hits) process.stdout.write(`  ${f}:${h.line} — rule '${h.rule}'\n`);
+  }
+  if (process.argv.includes('--dry-run')) {
+    process.stdout.write(`secret-scan --baseline (dry-run): ${hitFiles.size} file(s) would be allowlisted\n`);
+    process.exit(0);
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  const existing = existsSync(eng.allowlistPath) ? readFileSync(eng.allowlistPath, 'utf8') : '';
+  const block = `\n# baseline ${stamp} — pre-existing hits at install; review and delete entries as you clean them up\n` +
+    [...hitFiles.keys()].map((f) => `${f}\n`).join('');
+  writeFileSync(eng.allowlistPath, existing.replace(/\n*$/, '\n') + block, 'utf8');
+  process.stdout.write(`secret-scan --baseline: ${hitFiles.size} file(s) appended to ${path.relative(cwd, eng.allowlistPath) || eng.allowlistPath}\n`);
+  process.exit(0);
+}
+
 function main() {
   if (process.argv.includes('--stdin')) return mainStdin();
+  if (process.argv.includes('--diff')) return mainDiff();
+  if (process.argv.includes('--baseline')) return mainBaseline();
   let payload;
   try {
     const raw = readStdinSync();

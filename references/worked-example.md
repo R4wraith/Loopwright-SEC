@@ -17,7 +17,7 @@ This is the canonical run of the process end-to-end. Use it as a template for ho
 - **Scope + seam:** defer cloud/hosted; the **schema is the seam** that makes them cheap to add later.
 
 ## Step 3 — Roster
-Spine (reviewer, test-engineer, integrator, release-manager, performance-engineer, threat-modeler, appsec-reviewer) + four component-owners, each with a `manifests/<name>.jsonl` read-list:
+Spine (reviewer, test-engineer, integrator, release-manager, appsec-reviewer; `threat-modeler` opted in via `loop-config.json` `verify.extra_agents` because the sensor parses untrusted events) + four component-owners, each with a `manifests/<name>.jsonl` read-list:
 
 - **schema-architect** (keystone) — envelope + typed bodies + correlation (exact/lineage/temporal/none) + hash-chain + semver; small but keeps every detection engine pluggable.
 - **sensor-integrator** — wraps Tetragon; normalizer fills correlation by process lineage; detect-only fallback on old kernels; the normalizer is a hostile-input parser (bound, validate, no panics).

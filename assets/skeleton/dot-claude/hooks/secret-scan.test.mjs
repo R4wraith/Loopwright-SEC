@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 
-import { scanFile, loadAllowlist, isAllowlisted } from './secret-scan.mjs';
+import { scanFile, loadAllowlist, isAllowlisted, isExcludedPath, rulesFor, addedLinesByFile, scanDiff } from './secret-scan.mjs';
 import { loadPatterns } from './guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -337,5 +337,180 @@ describe('isMain win32 casing (v2 defect pin) — case-mangled invocation still 
     assert.equal(r.code, 2, `expected the scan to fire (exit 2) via case-mangled argv[1] '${mangled}'; got exit ${r.code} (main() did not run?)`);
     assert.match(r.stderr, /UNQUOTED_ENV_ASSIGNMENT/);
     assert.ok(!r.stderr.includes(secretValue), 'stderr must never contain the secret value (F36)');
+  });
+});
+
+describe('G6 default exclusions — legitimate secret-shaped files are not leaks', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456'; // # pragma: allowlist secret
+
+  test('isExcludedPath: .env*, *.example, fixtures/, __snapshots__/ — and nothing else', () => {
+    for (const p of ['.env', '/proj/.env.local', 'apps/web/.env.production', 'config.yaml.example', '.env.example',
+      'test/fixtures/tokens.json', 'C:\\proj\\src\\__snapshots__\\a.snap']) {
+      assert.equal(isExcludedPath(p), true, p);
+    }
+    for (const p of ['src/env.ts', 'src/config.js', 'environment.json', 'fixtures.js', 'examples/a.js', 'a.env']) {
+      assert.equal(isExcludedPath(p), false, p);
+    }
+  });
+
+  test('rulesFor: JWT + quoted-password rules are off in test files only', () => {
+    const names = (f) => rulesFor(f, patterns).map((p) => p.name);
+    for (const f of ['src/auth.test.ts', 'src/auth.spec.js', 'src/__tests__/auth.js', 'tests/__tests__/x.py']) {
+      assert.ok(!names(f).includes('JWT_TOKEN') && !names(f).includes('QUOTED_KEY_TOKEN_PASSWORD'), f);
+      assert.ok(names(f).includes('AWS_ACCESS_KEY_ID'), 'real credentials still scanned in tests');
+    }
+    assert.deepEqual(names('src/auth.ts'), patterns.map((p) => p.name));
+    assert.deepEqual(names('test_auth.py'), patterns.map((p) => p.name), 'pytest naming is not a *.test.* file — stays fully scanned');
+  });
+
+  test('scanFile: a .env with a real-looking key => no hits; the same content in src/ => hits', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'g6-env-'));
+    const env = path.join(dir, '.env');
+    fs.writeFileSync(env, 'AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP\nAPI_KEY=plainunquotedvalue123\n'); // # pragma: allowlist secret
+    assert.deepEqual(scanFile(env, patterns, []), []);
+    const src = path.join(dir, 'config.js');
+    fs.writeFileSync(src, 'const k = "AKIAABCDEFGHIJKLMNOP";\n'); // # pragma: allowlist secret
+    assert.equal(scanFile(src, patterns, []).length, 1);
+  });
+
+  test('scanFile: a JWT fixture in *.test.ts is silent; the same JWT in a non-test file fires', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'g6-jwt-'));
+    const t = path.join(dir, 'auth.test.ts');
+    fs.writeFileSync(t, `const token = "${JWT}";\nconst cfg = { password: "testpass123" };\n`);
+    assert.deepEqual(scanFile(t, patterns, []), []);
+    const s = path.join(dir, 'auth.ts');
+    fs.writeFileSync(s, `const token = "${JWT}";\n`);
+    assert.equal(scanFile(s, patterns, [])[0].rule, 'JWT_TOKEN');
+  });
+
+  test('PostToolUse hook on a .env file => exit 0 (no "scrub" demand on the file that is supposed to hold secrets)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'g6-hook-'));
+    const env = path.join(dir, '.env');
+    fs.writeFileSync(env, 'STRIPE_KEY=sk_live_' + 'a'.repeat(26) + '\n'); // # pragma: allowlist secret
+    const r = (() => {
+      try {
+        execFileSync(process.execPath, [SCAN_PATH], { input: JSON.stringify({ tool_input: { file_path: env } }), stdio: ['pipe', 'pipe', 'pipe'] });
+        return { code: 0 };
+      } catch (e) { return { code: e.status, stderr: String(e.stderr) }; }
+    })();
+    assert.equal(r.code, 0);
+  });
+
+  test('shipped secret-allowlist.txt exists, is comments-only, and loads as []', () => {
+    const p = path.join(HERE, 'secret-allowlist.txt');
+    assert.ok(fs.existsSync(p));
+    assert.deepEqual(loadAllowlist(p), []);
+  });
+});
+
+describe('G6 --diff mode — added lines, per file, exclusions + allowlist applied', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456'; // # pragma: allowlist secret
+  const diff = [
+    'diff --git a/src/a.js b/src/a.js', '--- a/src/a.js', '+++ b/src/a.js', '@@ -0,0 +1,2 @@',
+    '+const ok = 1;', '+const k = "AKIAABCDEFGHIJKLMNOP";', // # pragma: allowlist secret
+    'diff --git a/.env b/.env', '--- /dev/null', '+++ b/.env', '@@ -0,0 +1 @@', '+API_KEY=plainunquotedvalue123',
+    'diff --git a/src/x.test.ts b/src/x.test.ts', '--- a/src/x.test.ts', '+++ b/src/x.test.ts', '@@ -1 +1 @@',
+    `+const t = "${JWT}";`,
+    'diff --git a/gone.txt b/gone.txt', '--- a/gone.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-AKIAABCDEFGHIJKLMNOP', // # pragma: allowlist secret
+    'diff --git a/fx.json b/test/fixtures/fx.json', '--- a/x', '+++ b/test/fixtures/fx.json', '@@', `+"${JWT}"`,
+    'diff --git a/lib/c.js b/lib/c.js', '--- a/lib/c.js', '+++ b/lib/c.js', '@@', '+++plus = "AKIAABCDEFGHIJKLMNOP"', // # pragma: allowlist secret
+  ].join('\n');
+
+  test('addedLinesByFile attributes + lines to their +++ b/ file; --- headers and deletions are ignored', () => {
+    const m = addedLinesByFile(diff);
+    assert.deepEqual([...m.keys()], ['src/a.js', '.env', 'src/x.test.ts', 'test/fixtures/fx.json', 'lib/c.js']);
+    assert.equal(m.get('src/a.js').length, 2);
+    assert.equal(m.get('lib/c.js').length, 1, 'an added line whose content starts with ++ is still an added line (only `+++ ` with a space is a header)');
+  });
+
+  test('scanDiff: only the src/ AWS key fires (not .env, not the test JWT, not the fixture)', () => {
+    const hits = scanDiff(diff, patterns, []);
+    assert.deepEqual(hits, [{ file: 'src/a.js', line: 2, rule: 'AWS_ACCESS_KEY_ID' }, { file: 'lib/c.js', line: 1, rule: 'AWS_ACCESS_KEY_ID' }]);
+    assert.deepEqual(scanDiff(diff, patterns, ['src/a.js', 'lib/c.js']), [], 'allowlist suppresses the files');
+  });
+
+  test('process: --diff exits 1 with file + rule (never the value); clean diff exits 0', () => {
+    let r;
+    try {
+      execFileSync(process.execPath, [SCAN_PATH, '--diff'], { input: diff, stdio: ['pipe', 'pipe', 'pipe'] });
+      r = { code: 0, stderr: '' };
+    } catch (e) { r = { code: e.status, stderr: String(e.stderr) }; }
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /src\/a\.js \(added line 2\) — rule 'AWS_ACCESS_KEY_ID'/);
+    assert.ok(!r.stderr.includes('AKIAABCDEFGHIJKLMNOP')); // # pragma: allowlist secret
+    assert.ok(!r.stderr.includes('.env'), '.env never reported');
+    execFileSync(process.execPath, [SCAN_PATH, '--diff'], { input: '+++ b/src/a.js\n+hello\n', stdio: ['pipe', 'pipe', 'pipe'] });
+  });
+});
+
+describe('G6 --baseline — brownfield repo starts green without editing product code', () => {
+  const gitOK = (() => {
+    try { execFileSync('git', ['--version'], { stdio: 'pipe' }); return true; } catch { return false; }
+  })();
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456'; // # pragma: allowlist secret
+
+  function brownfield() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'g6-baseline-'));
+    const git = (...a) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'user.name', 't');
+    fs.mkdirSync(path.join(dir, '.claude', 'hooks'), { recursive: true });
+    for (const f of ['secret-scan.mjs', 'guard.mjs', 'secret-patterns.txt', 'secret-allowlist.txt'])
+      fs.copyFileSync(path.join(HERE, f), path.join(dir, '.claude', 'hooks', f));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.gitignore'), '.env\n');
+    fs.writeFileSync(path.join(dir, '.env'), 'STRIPE_KEY=sk_live_' + 'a'.repeat(26) + '\n'); // # pragma: allowlist secret
+    fs.writeFileSync(path.join(dir, 'src', 'legacy.js'), `const seeded = "${JWT}"; // pre-existing, tracked\n`);
+    fs.writeFileSync(path.join(dir, 'src', 'ok.js'), 'export const x = 1;\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'legacy');
+    return { dir, git };
+  }
+
+  test('--baseline appends the hitting tracked file (not .env, not clean files) and a re-scan is silent', { skip: !gitOK }, () => {
+    const { dir } = brownfield();
+    const scan = path.join(dir, '.claude', 'hooks', 'secret-scan.mjs');
+    const allow = path.join(dir, '.claude', 'hooks', 'secret-allowlist.txt');
+    const out = execFileSync(process.execPath, [scan, '--baseline'], { cwd: dir, encoding: 'utf8' });
+    assert.match(out, /src\/legacy\.js:1 — rule 'JWT_TOKEN'/);
+    assert.match(out, /1 file\(s\) appended/);
+    assert.ok(!out.includes(JWT), 'never prints the value');
+    const list = loadAllowlist(allow);
+    assert.deepEqual(list, ['src/legacy.js']);
+    // The PostToolUse hook on the now-allowlisted legacy file is silent; a fresh secret in a new file still fires.
+    const hook = (file) => {
+      try {
+        execFileSync(process.execPath, [scan], { input: JSON.stringify({ tool_input: { file_path: file } }), cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
+        return 0;
+      } catch (e) { return e.status; }
+    };
+    assert.equal(hook(path.join(dir, 'src', 'legacy.js')), 0);
+    const fresh = path.join(dir, 'src', 'new.js');
+    fs.writeFileSync(fresh, 'const k = "AKIAABCDEFGHIJKLMNOP";\n'); // # pragma: allowlist secret
+    assert.equal(hook(fresh), 2);
+    // Idempotent-ish: a second run finds nothing new.
+    const again = execFileSync(process.execPath, [scan, '--baseline'], { cwd: dir, encoding: 'utf8' });
+    assert.match(again, /0 files hit/);
+  });
+
+  test('pre-commit: staging .env.example / a JWT in *.test.ts passes; a key in src/ is blocked', { skip: !gitOK }, () => {
+    const { dir, git } = brownfield();
+    fs.mkdirSync(path.join(dir, '.claude', 'githooks'), { recursive: true });
+    const hook = path.join(dir, '.claude', 'githooks', 'pre-commit');
+    fs.copyFileSync(path.join(HERE, '..', 'githooks', 'pre-commit'), hook);
+    fs.chmodSync(hook, 0o755);
+    git('config', 'core.hooksPath', '.claude/githooks');
+    const commit = (name, content) => {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), content);
+      git('add', name);
+      try { git('commit', '-q', '-m', 'x'); return { code: 0, stderr: '' }; } catch (e) { return { code: e.status, stderr: String(e.stderr) }; }
+    };
+    assert.equal(commit('.env.example', 'API_KEY=plainunquotedvalue123\n').code, 0);
+    assert.equal(commit('src/auth.test.ts', `const t = "${JWT}";\n`).code, 0);
+    const r = commit('src/auth.ts', 'const k = "AKIAABCDEFGHIJKLMNOP";\n'); // # pragma: allowlist secret
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /src\/auth\.ts .*AWS_ACCESS_KEY_ID/);
   });
 });

@@ -55,7 +55,7 @@ import {
   atomicWriteFileSync,
   nowSec,
 } from './loop-state.mjs';
-import { appendEvent, readLedger } from './ledger.mjs';
+import { appendEvent, readLedger, replay } from './ledger.mjs';
 import { parseBoard } from './tasks.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +77,7 @@ function envFor(dir, extra = {}) {
     LOOPWRIGHT_LEDGER: path.join(dir, 'ledger', 'events.jsonl'),
     LOOPWRIGHT_RUNTIME_DIR: path.join(dir, '.runtime'),
     LOOPWRIGHT_PROJECT_DIR: dir,
+    LOOPWRIGHT_AGENTS_DIR: path.join(dir, 'agents'),
     LOOPWRIGHT_OPERATOR: 'testop',
     ...extra,
   };
@@ -107,10 +108,12 @@ function eventsOf(dir, kind) {
 // ---------------------------------------------------------------------------
 
 test('DEFAULT_CONFIG carries the v3 nested shape with the pinned values (§5.1)', () => {
-  assert.equal(DEFAULT_CONFIG.shift.max_iterations, 40);
+  assert.equal(DEFAULT_CONFIG.shift.max_iterations, 12, 'G7: a shift is a bounded envelope');
   assert.equal(DEFAULT_CONFIG.shift.max_wall_clock_sec, 21600);
   assert.equal(DEFAULT_CONFIG.shift.idle_gap_cap_sec, 600);
-  assert.deepEqual(DEFAULT_CONFIG.run, { max_shifts: 0, max_iterations: 0, max_active_seconds: 0 });
+  assert.deepEqual(DEFAULT_CONFIG.run, { max_shifts: 0, max_iterations: 60, max_active_seconds: 0 });
+  assert.deepEqual(DEFAULT_CONFIG.budget, { max_dispatches_per_shift: 24, max_parallel_subagents: 3, cost_per_dispatch_usd: { haiku: 0.05, sonnet: 0.3, opus: 1.5 } });
+  assert.deepEqual(DEFAULT_CONFIG.verify.extra_agents, [], 'G7: performance-engineer/threat-modeler are opt-in');
   assert.equal(DEFAULT_CONFIG.milestone.gate_block_max, 3);
   assert.equal(DEFAULT_CONFIG.milestone.approval_ttl_hours, 72);
   assert.equal(DEFAULT_CONFIG.milestone.milestone_iter_soft, 12);
@@ -173,8 +176,9 @@ test('effectiveBudget: fresh config wins, budget_override beats config (§5.2)',
   assert.equal(eff.shift.max_iterations, 60);
   assert.equal(eff.run.max_shifts, 9);
   assert.equal(eff.shift.max_wall_clock_sec, 21600, 'un-overridden keys come from config');
-  assert.equal(effectiveBudget(cfg, { budget_override: null }).shift.max_iterations, 40);
-  assert.equal(effectiveBudget(cfg, { budget_override: { 'shift.bogus_key': 1, 'nonsense': 2 } }).shift.max_iterations, 40, 'unknown override keys ignored');
+  assert.equal(effectiveBudget(cfg, { budget_override: null }).shift.max_iterations, 12);
+  assert.equal(effectiveBudget(cfg, { budget_override: { 'budget.max_dispatches_per_shift': 40 } }).budget.max_dispatches_per_shift, 40, 'budget scope is overridable');
+  assert.equal(effectiveBudget(cfg, { budget_override: { 'shift.bogus_key': 1, 'nonsense': 2 } }).shift.max_iterations, 12, 'unknown override keys ignored');
 });
 
 // ---------------------------------------------------------------------------
@@ -704,7 +708,8 @@ test('--start-shift resets per-shift fields, PRESERVES watermarks/approvals, inc
     writeState(path.join(dir, 'loop.json'), st);
     assert.equal(cli(dir, ['--end-shift']).status, 0);
 
-    const r = cli(dir, ['--start-shift', '--operator', 'nightop', '--mode', 'headless', '--budget-iters', '12']);
+    const r = cli(dir, ['--start-shift', '--operator', 'nightop', '--mode', 'headless', '--budget-iters', '7']);
+    assert.match(r.stdout, /budget: 0\/7 iterations · 0\/24 dispatches · ~\$0\.00 est · 0\/21600s active · ≤3 parallel/, 'G7: ceilings printed before the shift starts');
     assert.equal(r.status, 0, r.stderr);
     const after = readJson(path.join(dir, 'loop.json'));
     assert.equal(after.shift_id, 's-002');
@@ -723,13 +728,13 @@ test('--start-shift resets per-shift fields, PRESERVES watermarks/approvals, inc
     assert.equal(after.last_commit_sha, 'keepme');
     assert.equal(after.verified_tree_sha, 'keeptree');
     assert.equal(after.approval_token.value, 'v', 'approval never touched by shift start');
-    assert.deepEqual(after.budget_override, { 'shift.max_iterations': 12 });
-    assert.equal(after.budget.max_iterations, 12, 'snapshot reflects the effective per-shift override');
+    assert.deepEqual(after.budget_override, { 'shift.max_iterations': 7 });
+    assert.equal(after.budget.max_iterations, 7, 'snapshot reflects the effective per-shift override');
     const started = eventsOf(dir, 'shift_started');
     assert.equal(started.length, 2);
     assert.equal(started[1].data.operator, 'nightop');
     assert.equal(started[1].data.mode, 'headless');
-    assert.equal(started[1].data.budget.max_iterations, 12);
+    assert.equal(started[1].data.budget.max_iterations, 7);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1178,4 +1183,379 @@ test('rehydrateFromLedger on an empty event list is a no-op fresh state', () => 
   assert.equal(s.shift_id, null);
   assert.equal(s.shift_ended, false);
   assert.deepEqual(s.run_totals, { shifts: 0, iterations: 0, active_seconds: 0 });
+});
+
+// ---------------------------------------------------------------------------
+// G4 — shift start moves the journal watermark to HEAD (human commits between
+// shifts are never diffed by journal-integrity; fitness checklist #3)
+// ---------------------------------------------------------------------------
+
+test('--init / --start-shift in a git repo: last_commit_sha = HEAD, shift_started carries head, replay agrees', () => {
+  const dir = tmpDir();
+  try {
+    const g = (args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' }).stdout.trim();
+    g(['init', '-q']);
+    g(['config', 'user.email', 't@example.com']);
+    g(['config', 'user.name', 'T']);
+    g(['config', 'commit.gpgsign', 'false']);
+    writeFileSync(path.join(dir, 'a.txt'), '1\n', 'utf8');
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'c1']);
+    const c1 = g(['rev-parse', 'HEAD']);
+    assert.equal(cli(dir, ['--init']).status, 0);
+    let st = readJson(path.join(dir, 'loop.json'));
+    assert.equal(st.last_commit_sha, c1, 'watermark bootstrapped at --init');
+    assert.equal(eventsOf(dir, 'shift_started')[0].data.head, c1);
+
+    assert.equal(cli(dir, ['--end-shift']).status, 0);
+    // A human commits with no shift open.
+    writeFileSync(path.join(dir, 'a.txt'), '2\n', 'utf8');
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'c2 by a human']);
+    const c2 = g(['rev-parse', 'HEAD']);
+    assert.equal(cli(dir, ['--start-shift']).status, 0);
+    st = readJson(path.join(dir, 'loop.json'));
+    assert.equal(st.last_commit_sha, c2, 'new shift starts at the current HEAD - c2 is not the shift\'s business');
+    assert.equal(st.journal_dirty, false);
+    // Replay from the ledger alone agrees (loop.json is disposable).
+    const rep = replay(readLedger(ledgerPath(dir)));
+    assert.equal(rep.last_commit_sha, c2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G5 / G13: multi-dev — branch-keyed shift ids, per-operator handoff, --new-id, doctor
+// ---------------------------------------------------------------------------
+import { mintShiftId, slugify, handoffPathFor, resolvePaths, foreignStagedPaths, loadConfig as loadConfig2 } from './loop-state.mjs';
+
+function gitRepo(dir) {
+  const g = (args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' }).stdout.trim();
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 't@example.com']);
+  g(['config', 'user.name', 'T']);
+  g(['config', 'commit.gpgsign', 'false']);
+  writeFileSync(path.join(dir, 'a.txt'), '1\n', 'utf8');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'c1']);
+  return g;
+}
+
+test('slugify / mintShiftId: branch-keyed ids, per-branch sequence, never reuse an id the ledger already holds', () => {
+  assert.equal(slugify('feat/Login Page!'), 'feat-login-page');
+  assert.equal(slugify(null), '');
+  assert.deepEqual(mintShiftId([], 'main'), { id: 's-main-001', seq: 1 });
+  const evs = [
+    { event: 'shift_started', shift: 's-main-001' },
+    { event: 'shift_started', shift: 's-main-002' },
+    { event: 'shift_started', shift: 's-feat-x-001' },
+    { event: 'shift_started', shift: 's-002' }, // legacy run-wide id
+  ];
+  assert.deepEqual(mintShiftId(evs, 'main'), { id: 's-main-003', seq: 3 }, 'sequence is per branch');
+  assert.deepEqual(mintShiftId(evs, 'feat/x'), { id: 's-feat-x-002', seq: 2 });
+  assert.deepEqual(mintShiftId(evs, null, 2), { id: 's-003', seq: 3 }, 'no branch: legacy s-NNN, bumped past the merged-in s-002');
+  assert.equal(shiftIdFromSeq(7, 'main'), 's-main-007');
+  assert.equal(parseHandoffStamp('# HANDOFF — shift s-feat-x-002\n').shift, 's-feat-x-002', 'stamp grammar accepts branch-keyed ids');
+});
+
+test('--init in a git repo mints s-<branch>-001; the shift_started event and every later event carry branch; --status shows it', () => {
+  const dir = tmpDir();
+  try {
+    gitRepo(dir);
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const st = readJson(path.join(dir, 'loop.json'));
+    assert.equal(st.shift_id, 's-main-001');
+    assert.equal(st.branch, 'main');
+    const started = eventsOf(dir, 'shift_started')[0];
+    assert.equal(started.branch, 'main');
+    assert.equal(started.data.branch, 'main');
+    assert.equal(cli(dir, ['--log-routine', 'x']).status, 0);
+    assert.equal(eventsOf(dir, 'routine_run')[0].branch, 'main', 'G13: every ledger event carries branch');
+    const s = JSON.parse(cli(dir, ['--status', '--json']).stdout);
+    assert.equal(s.shift.branch, 'main');
+    assert.equal(cli(dir, ['--end-shift']).status, 0);
+    assert.equal(cli(dir, ['--start-shift']).status, 0);
+    assert.equal(readJson(path.join(dir, 'loop.json')).shift_id, 's-main-002', 'per-branch sequence');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('one live shift per branch: a teammate\'s open shift merged in from another branch is neither adopted nor closed; --doctor reports it', () => {
+  const dir = tmpDir();
+  try {
+    gitRepo(dir);
+    // Ledger as it looks after merging a teammate's branch: their shift is open on feat/b.
+    appendEvent(ledgerPath(dir), { run: 'r-x', shift: null, session: 'cli', actor: 'cli:init', branch: 'feat/b' }, 'run_started', { goal_hash: null });
+    appendEvent(ledgerPath(dir), { run: 'r-x', shift: 's-feat-b-001', session: 'cli', actor: 'cli:start-shift', branch: 'feat/b' },
+      'shift_started', { seq: 1, operator: 'bob', mode: 'interactive', branch: 'feat/b', budget: {}, implicit: false });
+    appendEvent(ledgerPath(dir), { run: 'r-x', shift: 's-feat-b-001', session: 'bobsess', actor: 'hook:budget-stop', branch: 'feat/b' }, 'iteration', { n: 3, active_seconds: 90 });
+    // No loop.json on this machine ⇒ rehydrate. On branch main, bob's shift is not ours.
+    const r = cli(dir, ['--start-shift']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /closed \((crash|auto_stale)\)/, "bob's open shift must NOT be closed as ours");
+    assert.equal(eventsOf(dir, 'shift_ended').length, 0, 'no shift_ended forged for a foreign shift');
+    assert.equal(eventsOf(dir, 'handoff_written').length, 0, 'no crash-backfill handoff written for a foreign shift');
+    const st = readJson(path.join(dir, 'loop.json'));
+    assert.equal(st.shift_id, 's-main-001');
+    assert.equal(st.iteration, 0, "bob's iteration counter never leaked into our shift");
+    const d = cli(dir, ['--doctor']);
+    assert.match(d.stdout, /shift s-feat-b-001 is open on branch feat\/b \(operator bob\)/);
+    // Rehydrate with the branch known keeps the same answer (readState 5th arg).
+    const fresh = readState(path.join(dir, 'nope.json'), ledgerPath(dir), DEFAULT_CONFIG, nowSec(), { branch: 'feat/b' });
+    assert.equal(fresh.shift_id, 's-feat-b-001', "on bob's own branch his shift IS the open one");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--doctor flags a shift id that was started twice (pre-G13 ledgers merged from two machines) — reported, never rewritten', () => {
+  const dir = tmpDir();
+  try {
+    const env = { run: 'r-x', session: 'cli', actor: 'cli:start-shift' };
+    appendEvent(ledgerPath(dir), { ...env, shift: 's-002', branch: 'feat/a' }, 'shift_started', { seq: 2, operator: 'ann', mode: 'interactive', budget: {}, implicit: false });
+    appendEvent(ledgerPath(dir), { ...env, shift: 's-002', branch: 'feat/b' }, 'shift_started', { seq: 2, operator: 'bob', mode: 'interactive', budget: {}, implicit: false });
+    const before = readFileSync(ledgerPath(dir), 'utf8');
+    const d = cli(dir, ['--doctor', '--repair']);
+    assert.equal(d.status, 0);
+    assert.match(d.stdout, /shift id s-002 was started 2×/);
+    assert.match(d.stdout, /ann@feat\/a/);
+    assert.match(d.stdout, /bob@feat\/b/);
+    assert.match(d.stdout, /doctor: \d+ issue\(s\) found/);
+    assert.equal(readFileSync(ledgerPath(dir), 'utf8'), before, 'append-only: --repair never rewrites history');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handoff is per operator under .runtime/handoff/<operator>.md by default; LOOPWRIGHT_HANDOFF_MD overrides; --status prints the path', () => {
+  const dir = tmpDir();
+  try {
+    const rt = path.join(dir, '.runtime');
+    assert.equal(handoffPathFor({ handoffMd: null, runtimeDir: rt }, 'Ann Example'), path.join(rt, 'handoff', 'ann-example.md'));
+    assert.equal(handoffPathFor({ handoffMd: null, runtimeDir: rt }, ''), path.join(rt, 'handoff', 'unknown.md'));
+    assert.equal(handoffPathFor({ handoffMd: '/x/H.md', runtimeDir: rt }, 'ann'), '/x/H.md');
+    // Real CLI with the override UNSET: auto-checkpoint lands in .runtime, HANDOFF.md is never written.
+    assert.equal(cli(dir, ['--init'], { LOOPWRIGHT_HANDOFF_MD: '' }).status, 0);
+    const r = cli(dir, ['--record-handoff', '--kind', 'auto-checkpoint'], { LOOPWRIGHT_HANDOFF_MD: '' });
+    assert.equal(r.status, 0, r.stderr);
+    const p = path.join(rt, 'handoff', 'testop.md');
+    assert.ok(existsSync(p), 'checkpoint written to the per-operator path');
+    assert.ok(!existsSync(path.join(dir, 'HANDOFF.md')), 'tracked HANDOFF.md untouched');
+    assert.equal(parseHandoffStamp(readFileSync(p, 'utf8')).shift, 's-001');
+    assert.equal(eventsOf(dir, 'handoff_written')[0].data.path, '.runtime/handoff/testop.md', 'ledger records where it went');
+    const s = JSON.parse(cli(dir, ['--status', '--json'], { LOOPWRIGHT_HANDOFF_MD: '' }).stdout);
+    assert.equal(s.handoff_path, p);
+    assert.equal(s.handoff.path, p);
+    assert.match(cli(dir, ['--status'], { LOOPWRIGHT_HANDOFF_MD: '' }).stdout, /path .*testop\.md/);
+    // authored: refuses until the per-operator file exists, naming the path.
+    const bad = cli(dir, ['--record-handoff', '--kind', 'authored'], { LOOPWRIGHT_HANDOFF_MD: '', LOOPWRIGHT_OPERATOR: 'testop' });
+    // (the checkpoint above already created it — so remove and check the refusal names the path)
+    unlinkSync(p);
+    const bad2 = cli(dir, ['--record-handoff', '--kind', 'authored'], { LOOPWRIGHT_HANDOFF_MD: '' });
+    assert.equal(bad2.status, 1);
+    assert.match(bad2.stderr, /testop\.md not found/);
+    assert.equal(bad.status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--new-id mints F-/L-/D-<yyyymmdd>-<4hex>; rejects other prefixes; touches no state', () => {
+  const dir = tmpDir();
+  try {
+    const f = cli(dir, ['--new-id', 'F']);
+    assert.equal(f.status, 0);
+    assert.match(f.stdout.trim(), /^F-\d{8}-[0-9a-f]{4}$/);
+    assert.match(cli(dir, ['--new-id', 'L']).stdout.trim(), /^L-\d{8}-[0-9a-f]{4}$/);
+    assert.match(cli(dir, ['--new-id', 'D']).stdout.trim(), /^D-\d{8}-[0-9a-f]{4}$/);
+    assert.equal(cli(dir, ['--new-id', 'T']).status, 1);
+    assert.ok(!existsSync(path.join(dir, 'loop.json')) && !existsSync(ledgerPath(dir)), 'pure — no loop.json, no ledger');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractOpenBlockerHighIds accepts collision-free F-<date>-<hex> ids alongside legacy F#', () => {
+  const md = [
+    '| ID | sev | type | status | mitigation | verified | source |',
+    '| F-20260824-a3f9 | high | injection | open | fix | — | reviewer |',
+    '| F-20260824-0b1c | blocker | authz | verified | done | rev · cmd | reviewer |',
+    '| F9 | high | dos | planned | fix | — | reviewer |',
+  ].join('\n');
+  assert.deepEqual(extractOpenBlockerHighIds(md), ['F-20260824-a3f9', 'F9']);
+});
+
+// ---------------------------------------------------------------------------
+// G3: delivery config section (strings, validated) · G9: pathspec-scoped stamp
+// ---------------------------------------------------------------------------
+
+test('loadConfig: delivery defaults to pr/main; trunk honoured; unknown mode / unsafe base fall back', () => {
+  const dir = tmpDir();
+  try {
+    const cfg = path.join(dir, 'loop-config.json');
+    assert.deepEqual(loadConfig2(path.join(dir, 'missing.json')).delivery, { mode: 'pr', base: 'main' });
+    writeFileSync(cfg, JSON.stringify({ delivery: { mode: 'trunk', base: 'develop' } }), 'utf8');
+    assert.deepEqual(loadConfig2(cfg).delivery, { mode: 'trunk', base: 'develop' });
+    writeFileSync(cfg, JSON.stringify({ delivery: { mode: 'yolo', base: '$(rm -rf /)' } }), 'utf8');
+    assert.deepEqual(loadConfig2(cfg).delivery, { mode: 'pr', base: 'main' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('foreignStagedPaths: outside-pathspec files and the always-foreign set are named; .env.example is fine', () => {
+  const staged = ['src/a.js', 'src/b.test.js', 'packages/other/wip.ts', '.env.local', '.claude/loop.json', '.env.example'];
+  assert.deepEqual(foreignStagedPaths(staged, ['src/a.js', 'src/b.test.js']), ['packages/other/wip.ts', '.env.local', '.claude/loop.json']);
+  // no pathspec: only the always-foreign set is refused
+  assert.deepEqual(foreignStagedPaths(staged, null), ['.env.local', '.claude/loop.json']);
+  assert.deepEqual(foreignStagedPaths(['src/a.js'], ['src/a.js']), []);
+});
+
+test('--set-verified-tree --paths stages ONLY the pathspec, stamps that tree, records paths; a teammate\'s dirty file stays unstaged', (t) => {
+  const dir = tmpDir();
+  try {
+    const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    if (git('init', '-q').status !== 0) { t.skip('git unavailable'); return; }
+    writeFileSync(path.join(dir, 'mine.js'), 'mine\n', 'utf8');
+    writeFileSync(path.join(dir, 'teammate-wip.js'), 'not my task\n', 'utf8');
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const r = cli(dir, ['--set-verified-tree', '--task', 'T1', '--tier', 'T1', '--paths', 'mine.js']);
+    assert.equal(r.status, 0, r.stderr);
+    const staged = git('diff', '--cached', '--name-only').stdout.trim().split('\n');
+    assert.deepEqual(staged, ['mine.js'], 'only the pathspec was staged — never git add -A');
+    assert.equal(readJson(path.join(dir, 'loop.json')).verified_tree_sha, git('write-tree').stdout.trim());
+    const ev = eventsOf(dir, 'slice_verified');
+    assert.deepEqual(ev[0].data.paths, ['mine.js']);
+    assert.equal(ev[0].data.task, 'T1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--set-verified-tree --paths REFUSES (exit 1, file named) when the index already holds a file outside the pathspec', (t) => {
+  const dir = tmpDir();
+  try {
+    const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    if (git('init', '-q').status !== 0) { t.skip('git unavailable'); return; }
+    writeFileSync(path.join(dir, 'mine.js'), 'mine\n', 'utf8');
+    writeFileSync(path.join(dir, 'teammate-wip.js'), 'not my task\n', 'utf8');
+    git('add', '--', 'teammate-wip.js'); // someone (or a stray git add -A) staged it earlier
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const r = cli(dir, ['--set-verified-tree', '--task', 'T1', '--tier', 'T1', '--paths', 'mine.js']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /REFUSED to stamp/);
+    assert.match(r.stderr, /- teammate-wip\.js/);
+    assert.match(r.stderr, /git restore --staged -- teammate-wip\.js/);
+    assert.equal(eventsOf(dir, 'slice_verified').length, 0, 'no stamp event on refusal');
+    assert.equal(readJson(path.join(dir, 'loop.json')).verified_tree_sha ?? null, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--set-verified-tree without --paths still refuses a staged .env.local (always-foreign), and notes the unscoped index otherwise', (t) => {
+  const dir = tmpDir();
+  try {
+    const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    if (git('init', '-q').status !== 0) { t.skip('git unavailable'); return; }
+    writeFileSync(path.join(dir, '.env.local'), 'X=1\n', 'utf8');
+    writeFileSync(path.join(dir, 'a.js'), 'a\n', 'utf8');
+    git('add', '-A');
+    assert.equal(cli(dir, ['--init']).status, 0);
+    let r = cli(dir, ['--set-verified-tree']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /- \.env\.local/);
+    git('rm', '--cached', '-q', '--', '.env.local'); // (restore --staged needs a HEAD; this repo has no commit yet)
+    r = cli(dir, ['--set-verified-tree']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /no --paths given/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--set-verified-tree --paths with no path argument is a usage error', () => {
+  const dir = tmpDir();
+  try {
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const r = cli(dir, ['--set-verified-tree', '--task', 'T1', '--paths']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--paths needs at least one path/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G7 — dispatch ceiling config, cost estimate, and the budget line in --status
+// ---------------------------------------------------------------------------
+
+import { dispatchStats, agentModelResolver, budgetLine } from './loop-state.mjs';
+
+test('loadConfig: budget.* numbers, cost table, and verify.extra_agents merge over defaults (bad values ignored)', () => {
+  const dir = tmpDir();
+  try {
+    const p = path.join(dir, 'loop-config.json');
+    writeFileSync(p, JSON.stringify({ budget: { max_dispatches_per_shift: 5, cost_per_dispatch_usd: { opus: 2, sonnet: 'x' } }, verify: { extra_agents: ['performance-engineer', '../evil', 7] } }), 'utf8');
+    const cfg = loadConfig(p);
+    assert.equal(cfg.budget.max_dispatches_per_shift, 5);
+    assert.equal(cfg.budget.max_parallel_subagents, 3, 'unset keys keep defaults');
+    assert.deepEqual(cfg.budget.cost_per_dispatch_usd, { haiku: 0.05, sonnet: 0.3, opus: 2 });
+    assert.deepEqual(cfg.verify.extra_agents, ['performance-engineer'], 'unsafe/non-string names dropped');
+    assert.deepEqual(loadConfig(path.join(dir, 'nope.json')).verify.extra_agents, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dispatchStats counts only this shift, tiers by agent model, estimates cost from the table', () => {
+  const ev = (shift, agent) => ({ event: 'dispatch', shift, data: { agent } });
+  const events = [ev('s-1', 'reviewer'), ev('s-1', 'release-manager'), ev('s-2', 'reviewer'), { event: 'iteration', shift: 's-1' }, ev('s-1', 'appsec-reviewer')];
+  const modelOf = (a) => ({ reviewer: 'sonnet', 'release-manager': 'haiku', 'appsec-reviewer': 'opus' })[a] || 'sonnet';
+  const st = dispatchStats(events, 's-1', DEFAULT_CONFIG.budget, modelOf);
+  assert.equal(st.count, 3);
+  assert.deepEqual(st.byModel, { haiku: 1, sonnet: 1, opus: 1 });
+  assert.equal(st.est_usd, 1.85);
+  assert.equal(dispatchStats(events, null, DEFAULT_CONFIG.budget).count, 0, 'no shift ⇒ nothing counted');
+  const line = budgetLine({ iteration: 3, active_seconds: 600 }, effectiveBudget(DEFAULT_CONFIG, null), st);
+  assert.equal(line, 'budget: 3/12 iterations · 3/24 dispatches (1 haiku · 1 sonnet · 1 opus) · ~$1.85 est · 600/21600s active · ≤3 parallel');
+});
+
+test('agentModelResolver reads model: from agents/<name>.md frontmatter, defaults to sonnet, rejects unsafe names', () => {
+  const dir = tmpDir();
+  try {
+    mkdirSync(path.join(dir, 'agents'));
+    writeFileSync(path.join(dir, 'agents', 'appsec-reviewer.md'), '---\nname: appsec-reviewer\nmodel: opus\n---\nbody', 'utf8');
+    writeFileSync(path.join(dir, 'agents', 'release-manager.md'), '---\nmodel: haiku\n---\n', 'utf8');
+    const modelOf = agentModelResolver(path.join(dir, 'agents'));
+    assert.equal(modelOf('appsec-reviewer'), 'opus');
+    assert.equal(modelOf('release-manager'), 'haiku');
+    assert.equal(modelOf('no-such-agent'), 'sonnet');
+    assert.equal(modelOf('../../etc/passwd'), 'sonnet');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--status prints dispatches used vs ceiling + cost estimate for the live shift (text and --json)', () => {
+  const dir = tmpDir();
+  try {
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const st = readJson(path.join(dir, 'loop.json'));
+    appendEvent(ledgerPath(dir), { run: st.run_id, shift: st.shift_id, session: 's', actor: 'hook:subagent-context' }, 'dispatch', { agent: 'reviewer', task: 'T1' });
+    appendEvent(ledgerPath(dir), { run: st.run_id, shift: st.shift_id, session: 's', actor: 'hook:subagent-context' }, 'dispatch', { agent: 'test-engineer', task: 'T1' });
+    appendEvent(ledgerPath(dir), { run: st.run_id, shift: 's-other', session: 's', actor: 'hook:subagent-context' }, 'dispatch', { agent: 'reviewer', task: 'T1' });
+    const h = cli(dir, ['--status']);
+    assert.equal(h.status, 0, h.stderr);
+    assert.match(h.stdout, /budget: 0\/12 iterations · 2\/24 dispatches \(2 sonnet\) · ~\$0\.60 est · 0\/21600s active · ≤3 parallel/);
+    const j = JSON.parse(cli(dir, ['--status', '--json']).stdout);
+    assert.deepEqual(j.shift.dispatches, { used: 2, ceiling: 24, by_model: { haiku: 0, sonnet: 2, opus: 0 }, est_usd: 0.6, max_parallel: 3 });
+    assert.equal(cli(dir, ['--extend-budget', 'budget.max_dispatches_per_shift=40', '--operator', 'ofek']).status, 0, 'budget scope is extendable');
+    assert.match(cli(dir, ['--status']).stdout, /2\/40 dispatches/);
+    assert.equal(cli(dir, ['--extend-budget', 'budget.cost_per_dispatch_usd=1']).status, 1, 'non-numeric key refused');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

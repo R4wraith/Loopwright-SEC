@@ -24,6 +24,7 @@
       "Bash(git restore -- .)",
       "Bash(git branch -D:*)",
       "Bash(git branch --delete --force:*)",
+      "Bash(gh pr merge:*)",
       "Bash(chmod 777:*)",
       "Bash(mkfs*:*)",
       "Bash(dd *of=/dev/*)"
@@ -38,8 +39,7 @@
       { "matcher": "Task", "hooks": [ { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent-context.mjs\"" } ] }
     ],
     "PostToolUse": [
-      { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/secret-scan.mjs\"" } ] },
-      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/journal-integrity.mjs\"" } ] }
+      { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/secret-scan.mjs\"" } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/budget-stop.mjs\"" } ] }

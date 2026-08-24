@@ -16,27 +16,99 @@
 // Determinism rules (pinned): no active task (no session pointer AND no single
 // active board row) ⇒ exit 0 passthrough with a stderr note — the hook never
 // guesses scope. Missing manifest ⇒ task-pointer-only preamble. Rows without a
-// `file` key are seeds — skipped. Caps: ≤100 manifest rows, preamble ≤8 KB
-// (overflow drops rows from the end, with a warning).
+// `file` key are seeds — skipped. G15: `file` may be a glob (expanded against the
+// project root); rows whose path no longer exists are DROPPED with one stderr line
+// (fail-open, never a block); the read list is capped at 12 rows. Caps: ≤100
+// manifest rows parsed, ≤12 listed, preamble ≤8 KB (overflow drops from the end).
 //
-// Ledger: appends `dispatch{agent, task}` (§2.2) — the audit line that pairs a
-// Task dispatch with the task it served. Best-effort: a ledger problem never
+// Ledger: appends `dispatch{agent, task, n}` (§2.2; n = 4-hex nonce so two same-second
+// dispatches stay distinct lines under readLedger's union-merge dedupe) — the audit
+// line that pairs a Task dispatch with the task it served. Best-effort: a ledger problem never
 // blocks a dispatch.
 //
-// Fail mode: fail-open. Any parse failure or throw ⇒ exit 0 with EMPTY stdout,
-// which leaves the original tool input untouched. Greppable stderr prefix:
+// G7 — the two DETERMINISTIC refusals (exit 2, dispatch does not happen):
+//   1. dispatch ceiling: while a shift is live, this shift's `dispatch` events are
+//      counted against loop-config.json budget.max_dispatches_per_shift; at the
+//      ceiling the hook prints the wind-down and exits 2. Raise for one shift with
+//      `loop-state.mjs --extend-budget budget.max_dispatches_per_shift=N`.
+//   2. opt-in agents: performance-engineer / threat-modeler are refused unless named
+//      in loop-config.json verify.extra_agents.
+//
+// Fail mode otherwise: fail-open. Any parse failure or throw ⇒ exit 0 with EMPTY
+// stdout, which leaves the original tool input untouched. Greppable stderr prefix:
 // `subagent-context:`. Fires per dispatch only — latency is off the per-turn path.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, globSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
-import { appendEvent } from './ledger.mjs';
+import { appendEvent, readLedger } from './ledger.mjs';
 import { parseBoard, activeRow } from './tasks.mjs';
+import { loadConfig, effectiveBudget } from './loop-state.mjs';
 
 export const MAX_MANIFEST_ROWS = 100;
+export const MAX_READ_LIST_ROWS = 12;
 export const MAX_PREAMBLE_BYTES = 8192;
 export const INJECT_MARKER = '<!-- loopwright-injected -->';
+/** Agents that ship in agents/ but are dispatched only when loop-config.json
+ * verify.extra_agents names them (G7: the Opus fan-out is opt-in). */
+export const OPT_IN_AGENTS = Object.freeze(['performance-engineer', 'threat-modeler']);
+
+const GLOB_CHARS = /[*?[\]{}]/;
+
+/** G15: turn manifest rows into an existing-files read list. Globs expand against
+ * `projectDir` (sorted, files only); a literal path that no longer exists is dropped
+ * (returned in `dropped` so the caller can log it ONCE); duplicates collapse; the
+ * result is capped at `cap` rows (`capped` = how many fell off the end). */
+export function resolveEntries(entries, projectDir, cap = MAX_READ_LIST_ROWS) {
+  const out = { entries: [], dropped: [], capped: 0 };
+  const seen = new Set();
+  const push = (file, reason) => {
+    const key = file.replace(/\\/g, '/');
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (out.entries.length >= cap) {
+      out.capped++;
+      return;
+    }
+    out.entries.push({ file: key, reason });
+  };
+  for (const e of entries) {
+    if (GLOB_CHARS.test(e.file)) {
+      let matches = [];
+      try {
+        matches = globSync(e.file, { cwd: projectDir }).filter((m) => {
+          try {
+            return statSync(path.join(projectDir, m)).isFile();
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        matches = [];
+      }
+      if (matches.length === 0) {
+        out.dropped.push(e.file);
+        continue;
+      }
+      for (const m of matches.map((m) => m.replace(/\\/g, '/')).sort()) push(m, e.reason);
+    } else if (existsSync(path.join(projectDir, e.file))) {
+      push(e.file, e.reason);
+    } else {
+      out.dropped.push(e.file);
+    }
+  }
+  return out;
+}
+
+/** G7: how many `dispatch` events this shift has already spent. */
+export function countShiftDispatches(events, shiftId) {
+  if (!shiftId) return 0;
+  let n = 0;
+  for (const e of Array.isArray(events) ? events : []) if (e && e.event === 'dispatch' && e.shift === shiftId) n++;
+  return n;
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
@@ -146,6 +218,20 @@ function manifestsDir() {
   return process.env.LOOPWRIGHT_MANIFESTS_DIR || path.join(claudeDir(), 'manifests');
 }
 
+function configPath() {
+  return process.env.LOOPWRIGHT_LOOP_CONFIG || path.join(here(), 'loop-config.json');
+}
+
+function projectDir() {
+  return process.env.LOOPWRIGHT_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || path.dirname(claudeDir());
+}
+
+/** exit 2 = the dispatch is refused; stderr is what Claude sees. */
+function refuse(msg) {
+  process.stderr.write(`subagent-context: ${msg}\n`);
+  process.exit(2);
+}
+
 function readFileSoft(p) {
   try {
     return readFileSync(p, 'utf8');
@@ -201,6 +287,43 @@ function main() {
       return;
     }
 
+    // G7 (1/2): opt-in agents are refused unless loop-config.json names them.
+    const config = loadConfig(configPath());
+    let state = null;
+    const loopRaw = readFileSoft(loopJsonPath());
+    if (loopRaw !== null) {
+      try {
+        const p = JSON.parse(loopRaw);
+        if (p && typeof p === 'object') state = p;
+      } catch {
+        /* best-effort */
+      }
+    }
+    const eff = effectiveBudget(config, state);
+    if (OPT_IN_AGENTS.includes(subagentType) && !eff.verify.extra_agents.includes(subagentType)) {
+      refuse(
+        `${subagentType} is an OPT-IN verify agent — dispatch refused. Enable it by adding "${subagentType}" to hooks/loop-config.json verify.extra_agents (default T3 spine: reviewer ∥ test-engineer + appsec-reviewer).`,
+      );
+      return;
+    }
+
+    // G7 (2/2): the per-shift dispatch ceiling — counted from the ledger, so it
+    // survives /clear, compaction, and crash. Only meaningful while a shift is live.
+    const shiftLive = !!(state && state.shift_id && !state.shift_ended);
+    const shiftId = shiftLive ? state.shift_id : null;
+    if (shiftLive) {
+      const used = countShiftDispatches(readLedger(ledgerPath()), shiftId);
+      const ceiling = eff.budget.max_dispatches_per_shift;
+      if (ceiling > 0 && used >= ceiling) {
+        refuse(
+          `dispatch ceiling reached: ${used}/${ceiling} dispatches this shift (${shiftId}) — dispatch refused. ` +
+            'Wind down: land or park the slice without subagents, then /handoff. A human may raise it for this shift: ' +
+            'node .claude/hooks/loop-state.mjs --extend-budget budget.max_dispatches_per_shift=<N>',
+        );
+        return;
+      }
+    }
+
     // Resolve the active task: session pointer first, board fallback — never guess.
     const board = (() => {
       const raw = readFileSoft(tasksMdPath());
@@ -230,21 +353,25 @@ function main() {
       process.stderr.write(
         'subagent-context: no active task — dispatch passthrough (claim one first: node .claude/hooks/loop-state.mjs --task T# --to in_progress)\n',
       );
+      // Still a dispatch the shift pays for: count it (task: null) so an unclaimed
+      // fan-out cannot slip under the ceiling. Best-effort.
+      if (shiftLive) {
+        try {
+          appendEvent(
+            ledgerPath(),
+            { run: state.run_id ?? null, shift: shiftId, session: sid || 'unknown', actor: 'hook:subagent-context', branch: state.branch ?? null },
+            'dispatch',
+            { agent: subagentType, task: null, n: randomBytes(2).toString('hex') },
+          );
+        } catch (e) {
+          process.stderr.write(`subagent-context: dispatch event not appended: ${e.message}\n`);
+        }
+      }
       passthrough();
       return;
     }
 
-    // Best-effort context: loop.json (shift line) + STATE.md (Now/Next lines).
-    let state = null;
-    const loopRaw = readFileSoft(loopJsonPath());
-    if (loopRaw !== null) {
-      try {
-        const p = JSON.parse(loopRaw);
-        if (p && typeof p === 'object') state = p;
-      } catch {
-        /* best-effort */
-      }
-    }
+    // Best-effort context: STATE.md (Now/Next lines).
     let nowLine = null;
     let nextLine = null;
     const stateMd = readFileSoft(stateMdPath());
@@ -262,9 +389,17 @@ function main() {
       const manifestRaw = readFileSoft(path.join(manifestsDir(), `${subagentType}.jsonl`));
       if (manifestRaw !== null) {
         const parsed = parseManifest(manifestRaw);
-        entries = parsed.entries;
         if (parsed.bad > 0) process.stderr.write(`subagent-context: manifest ${subagentType}.jsonl: skipped ${parsed.bad} unparseable line(s)\n`);
         if (parsed.capped > 0) process.stderr.write(`subagent-context: manifest ${subagentType}.jsonl: capped at ${MAX_MANIFEST_ROWS} rows (${parsed.capped} dropped)\n`);
+        // G15: globs expand, stale paths drop (logged once, never a block), list ≤12.
+        const resolved = resolveEntries(parsed.entries, projectDir());
+        entries = resolved.entries;
+        if (resolved.dropped.length > 0) {
+          process.stderr.write(
+            `subagent-context: manifest ${subagentType}.jsonl: dropped ${resolved.dropped.length} row(s) whose path no longer exists (fix the manifest): ${resolved.dropped.join(', ')}\n`,
+          );
+        }
+        if (resolved.capped > 0) process.stderr.write(`subagent-context: manifest ${subagentType}.jsonl: read list capped at ${MAX_READ_LIST_ROWS} rows (${resolved.capped} dropped)\n`);
       }
     } else {
       process.stderr.write(`subagent-context: unsafe subagent_type name — manifest lookup skipped\n`);
@@ -285,9 +420,10 @@ function main() {
           shift: state ? state.shift_id ?? null : null,
           session: sid || 'unknown',
           actor: 'hook:subagent-context',
+          branch: state ? state.branch ?? null : null,
         },
         'dispatch',
-        { agent: subagentType, task: row.id },
+        { agent: subagentType, task: row.id, n: randomBytes(2).toString('hex') },
       );
     } catch (e) {
       process.stderr.write(`subagent-context: dispatch event not appended: ${e.message}\n`);

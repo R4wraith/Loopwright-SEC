@@ -17,6 +17,13 @@
 // Fail-safe, not fail-closed (v2 posture carried): a missing or corrupt loop.json
 // degrades to rehydrate-then-fresh, never a throw. guard.mjs is the only
 // fail-closed hook in the harness.
+//
+// Multi-dev model (G5/G13): loop.json and .runtime/ are per-machine and git-ignored
+// (.claude/.gitignore ships). ONE LIVE SHIFT PER BRANCH: shift ids are
+// `s-<branch-slug>-NNN`, every ledger event carries `branch`, the handoff lives at
+// .runtime/handoff/<operator>.md, the compaction anchor at .runtime/anchor.md.
+// --doctor reports shift ids that were started more than once (a post-merge
+// collision from a pre-G13 ledger) and open shifts parked on other branches.
 
 import {
   readFileSync,
@@ -45,6 +52,9 @@ import {
   nextTaskId,
   activeRow,
   emptyBoard,
+  mintId,
+  idPattern,
+  ID_PREFIXES,
 } from './tasks.mjs';
 
 // ---------------------------------------------------------------------------
@@ -55,13 +65,13 @@ import {
 
 export const DEFAULT_CONFIG = Object.freeze({
   shift: Object.freeze({
-    max_iterations: 40,
+    max_iterations: 12, // G7: a shift is a bounded envelope, not a marathon — extend per shift with --budget-iters
     max_wall_clock_sec: 21600, // 6h of ACTIVE time (idle gaps capped) — see accumulateActiveSeconds
     idle_gap_cap_sec: 600,
   }),
   run: Object.freeze({
     max_shifts: 0,
-    max_iterations: 0,
+    max_iterations: 60, // G7: run-level runaway floor; 0 = unlimited
     max_active_seconds: 0,
   }),
   milestone: Object.freeze({
@@ -76,9 +86,34 @@ export const DEFAULT_CONFIG = Object.freeze({
   ledger: Object.freeze({
     rotate_lines: 5000,
   }),
+  // G3: how a verified slice leaves the machine. `pr` = feature branch + draft PR is the
+  // unit of done (agent never merges; guard blocks push/merge into `base`; a GitHub PR
+  // approval satisfies the milestone gate). `trunk` = the old merge-to-main-when-green.
+  delivery: Object.freeze({
+    mode: 'pr',
+    base: 'main',
+  }),
+  // G7: dispatch ceiling + cost visibility. subagent-context.mjs (PreToolUse Task) counts
+  // this shift's `dispatch` ledger events and exits 2 past max_dispatches_per_shift.
+  // max_parallel_subagents is the batching width /loop honors (prose-enforced: a hook
+  // cannot see concurrency). cost_per_dispatch_usd is a ROUGH per-tier table used only for
+  // the estimate printed by --start-shift/--status — ground it from your own bills.
+  budget: Object.freeze({
+    max_dispatches_per_shift: 24,
+    max_parallel_subagents: 3,
+    cost_per_dispatch_usd: Object.freeze({ haiku: 0.05, sonnet: 0.3, opus: 1.5 }),
+  }),
+  // G7: opt-in verify agents. performance-engineer and threat-modeler ship in agents/ but
+  // subagent-context.mjs refuses to dispatch them unless listed here.
+  verify: Object.freeze({
+    extra_agents: Object.freeze([]),
+  }),
 });
 
-const CONFIG_SECTIONS = ['shift', 'run', 'milestone', 'session', 'ledger'];
+const CONFIG_SECTIONS = ['shift', 'run', 'milestone', 'session', 'ledger', 'delivery', 'budget', 'verify'];
+export const MODEL_TIERS = ['haiku', 'sonnet', 'opus'];
+const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const DELIVERY_MODES = ['pr', 'trunk'];
 
 // v2 flat-shape acceptance (upgrade tolerance, pinned): flat keys map into the
 // nested sections. Nested keys win when both are present.
@@ -92,6 +127,8 @@ const V2_FLAT_MAP = Object.freeze({
 function copyConfig(cfg) {
   const out = {};
   for (const sec of CONFIG_SECTIONS) out[sec] = { ...cfg[sec] };
+  out.budget.cost_per_dispatch_usd = { ...cfg.budget.cost_per_dispatch_usd };
+  out.verify.extra_agents = [...cfg.verify.extra_agents];
   return out;
 }
 
@@ -118,6 +155,17 @@ export function loadConfig(configPath) {
       }
     }
   }
+  // delivery.* are strings; an unknown mode falls back to the default (pr) rather than
+  // silently unlocking trunk behaviour.
+  const d = parsed.delivery && typeof parsed.delivery === 'object' ? parsed.delivery : {};
+  cfg.delivery.mode = DELIVERY_MODES.includes(d.mode) ? d.mode : DEFAULT_CONFIG.delivery.mode;
+  cfg.delivery.base = typeof d.base === 'string' && /^[A-Za-z0-9._\/-]+$/.test(d.base) ? d.base : DEFAULT_CONFIG.delivery.base;
+  // budget.cost_per_dispatch_usd is a per-tier table; verify.extra_agents a list of agent names.
+  const b = parsed.budget && typeof parsed.budget === 'object' ? parsed.budget : {};
+  const costs = b.cost_per_dispatch_usd && typeof b.cost_per_dispatch_usd === 'object' ? b.cost_per_dispatch_usd : {};
+  for (const tier of MODEL_TIERS) if (Number.isFinite(costs[tier]) && costs[tier] >= 0) cfg.budget.cost_per_dispatch_usd[tier] = costs[tier];
+  const v = parsed.verify && typeof parsed.verify === 'object' ? parsed.verify : {};
+  cfg.verify.extra_agents = Array.isArray(v.extra_agents) ? v.extra_agents.filter((a) => typeof a === 'string' && AGENT_NAME_RE.test(a)) : [];
   return cfg;
 }
 
@@ -159,9 +207,56 @@ export function mintRunId(now = nowSec()) {
   return `r-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}T${p(d.getUTCHours())}${p(d.getUTCMinutes())}Z`;
 }
 
-/** shift_id = s-NNN, zero-padded (§4.1.1). */
-export function shiftIdFromSeq(seq) {
-  return `s-${String(seq).padStart(3, '0')}`;
+/** shift_id = s-NNN (no branch known) or s-<branch-slug>-NNN (G13: branch-keyed, so
+ * two operators on two branches can never mint the same id). NNN counts per branch. */
+export function shiftIdFromSeq(seq, branchSlug = '') {
+  const n = String(seq).padStart(3, '0');
+  return branchSlug ? `s-${branchSlug}-${n}` : `s-${n}`;
+}
+
+/** Filesystem/id-safe slug: lowercase, runs of non-[a-z0-9] → '-', ≤24 chars. */
+export function slugify(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24)
+    .replace(/-+$/, '');
+}
+
+/** Current git branch of the project, or null (detached HEAD / not a repo / no git). Fail-soft. */
+export function gitBranchSoft(cwd) {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: cwd || defaultProjectDir(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out && out !== 'HEAD' ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Mint the next shift id for `branch` from the ledger's shift_started history:
+ * per-branch sequence + 1, then bumped past any id that already exists (a merged-in
+ * ledger may already hold it). Pure given `events`. Returns {id, seq}. */
+export function mintShiftId(events, branch, fallbackSeq = 1) {
+  const slug = slugify(branch);
+  const prefix = slug ? `s-${slug}-` : 's-';
+  const used = new Set();
+  let max = 0;
+  for (const ev of events || []) {
+    if (ev.event !== 'shift_started' || !ev.shift) continue;
+    used.add(ev.shift);
+    if (ev.shift.startsWith(prefix)) {
+      const rest = ev.shift.slice(prefix.length);
+      if (/^\d+$/.test(rest)) max = Math.max(max, Number(rest));
+    }
+  }
+  let seq = slug ? max + 1 : Math.max(fallbackSeq, max + 1);
+  while (used.has(shiftIdFromSeq(seq, slug))) seq++;
+  return { id: shiftIdFromSeq(seq, slug), seq };
 }
 
 /** Operator resolution (§4.1.1): --operator flag → LOOPWRIGHT_OPERATOR env →
@@ -198,6 +293,7 @@ export function freshState(now = nowSec(), config = DEFAULT_CONFIG) {
     shift_id: null,
     shift_seq: 0,
     operator: null,
+    branch: null, // G13: git branch the open shift was started on (null = unknown / not a repo)
     mode: 'interactive',
     iteration: 0,
     started_at: now,
@@ -268,9 +364,23 @@ export function migrateV2State(v2, config = DEFAULT_CONFIG, now = nowSec()) {
  * verified_tree_sha with its later-commit invalidation (6), run_totals (7), the
  * open shift + its counters from that shift's iteration events (8). The lease (9)
  * is NEVER rehydrated — a fresh boot claims it per §4.2. */
-export function rehydrateFromLedger(fresh, events, now = nowSec()) {
+/** G13: split replay's open shifts by branch. `mine` = the open shift on `here` (or
+ * replay's open_shift when the branch is unknown on either side); `foreign` = every
+ * other open shift (a teammate's, union-merged in — never ours to resume or close). */
+export function partitionOpenShifts(rep, here) {
+  const all = [...(rep.open_shift ? [rep.open_shift] : []), ...Object.values(rep.parked_shifts || {})];
+  let mine = rep.open_shift || null;
+  if (mine && mine.branch && here && mine.branch !== here) {
+    mine = all.find((os) => os.branch === here) || null;
+  }
+  return { mine, foreign: all.filter((os) => os !== mine) };
+}
+
+export function rehydrateFromLedger(fresh, events, now = nowSec(), opts = {}) {
   const rep = replay(events);
   const st = { ...fresh };
+  const here = typeof opts.branch === 'function' ? opts.branch() : opts.branch;
+  rep.open_shift = partitionOpenShifts(rep, here).mine;
   if (rep.run_id) st.run_id = rep.run_id;
   st.milestone_ticked_count = rep.milestone_ticked_count;
   st.milestone_gate = rep.gate;
@@ -283,6 +393,7 @@ export function rehydrateFromLedger(fresh, events, now = nowSec()) {
     st.shift_id = os.id;
     st.shift_seq = Number.isFinite(os.seq) ? os.seq : st.run_totals.shifts + 1;
     st.operator = os.operator ?? st.operator;
+    st.branch = os.branch ?? null;
     st.mode = os.mode || 'interactive';
     st.iteration = os.iteration || 0;
     st.active_seconds = os.active_seconds || 0;
@@ -308,7 +419,7 @@ export function rehydrateFromLedger(fresh, events, now = nowSec()) {
 /** Read loop.json. Order (§8/WP1): parse OK ⇒ spread onto fresh (v2 flat files are
  * migrated in-memory first); missing/corrupt AND a readable ledger with events ⇒
  * rehydrateFromLedger; else fresh. Never throws. */
-export function readState(loopPath, ledgerPath = null, config = DEFAULT_CONFIG, now = nowSec()) {
+export function readState(loopPath, ledgerPath = null, config = DEFAULT_CONFIG, now = nowSec(), opts = {}) {
   let parsed = null;
   try {
     const raw = readFileSync(loopPath, 'utf8');
@@ -325,7 +436,7 @@ export function readState(loopPath, ledgerPath = null, config = DEFAULT_CONFIG, 
   if (ledgerPath) {
     try {
       const events = readLedger(ledgerPath);
-      if (events.length > 0) return rehydrateFromLedger(fresh, events, now);
+      if (events.length > 0) return rehydrateFromLedger(fresh, events, now, opts);
     } catch (e) {
       process.stderr.write(`loop-state: rehydrate failed, using fresh state: ${e.message}\n`);
     }
@@ -469,13 +580,14 @@ export function countTickedMilestones(stateMdText) {
 }
 
 /** FINDINGS.md open blocker/high extractor (same positional regex as
- * precompact-anchor.mjs — FINDINGS' 7-column schema is frozen). Local copy so this
- * CLI stays importable without pulling a hook file. */
+ * precompact-anchor.mjs — FINDINGS' 7-column schema is frozen). Accepts legacy
+ * `F12` and collision-free `F-20260824-a3f9` ids (tasks.mjs idPattern). */
+const FINDING_ROW_RE = new RegExp(`^\\|\\s*(${idPattern('F')})\\s*\\|\\s*(\\w+)\\s*\\|[^|]*\\|\\s*(\\w[\\w-]*)\\s*\\|`);
 export function extractOpenBlockerHighIds(findingsMdText) {
   if (!findingsMdText) return [];
   const ids = [];
   for (const line of String(findingsMdText).split('\n')) {
-    const m = line.match(/^\|\s*(F\d+)\s*\|\s*(\w+)\s*\|[^|]*\|\s*(\w[\w-]*)\s*\|/);
+    const m = line.match(FINDING_ROW_RE);
     if (!m) continue;
     const [, id, sev, status] = m;
     if (/^(blocker|high)$/i.test(sev) && !/^(verified|closed|accepted)$/i.test(status)) ids.push(id);
@@ -497,7 +609,7 @@ export function parseHandoffStamp(text) {
   if (!text) return null;
   const lines = String(text).split('\n');
   let shift = null;
-  const m1 = lines[0] && lines[0].match(/^#\s*HANDOFF\s*—\s*shift\s+(s-\d+)\s*$/);
+  const m1 = lines[0] && lines[0].match(/^#\s*HANDOFF\s*—\s*shift\s+(s-[a-z0-9][a-z0-9-]*)\s*$/i);
   if (m1) shift = m1[1];
   for (const line of lines.slice(0, 6)) {
     const m = line.match(
@@ -523,6 +635,53 @@ function runCeilingsText(runCfg) {
   if (runCfg.max_iterations > 0) parts.push(`${runCfg.max_iterations} iterations`);
   if (runCfg.max_active_seconds > 0) parts.push(`${runCfg.max_active_seconds}s active`);
   return parts.length ? `max ${parts.join(' · ')}` : 'unlimited';
+}
+
+/** G7: dispatches this shift has spent, by model tier, with a rough USD estimate.
+ * Counts `dispatch` ledger events whose `shift` matches; the agent's tier comes
+ * from agents/<name>.md frontmatter (`model:`), defaulting to sonnet. Pure over
+ * events + a resolver so it stays testable. */
+export function dispatchStats(events, shiftId, budgetCfg, modelOf = () => 'sonnet') {
+  const byModel = { haiku: 0, sonnet: 0, opus: 0 };
+  const byAgent = {};
+  let count = 0;
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || e.event !== 'dispatch' || !shiftId || e.shift !== shiftId) continue;
+    count++;
+    const agent = e.data && typeof e.data.agent === 'string' ? e.data.agent : 'unknown';
+    byAgent[agent] = (byAgent[agent] || 0) + 1;
+    const tier = modelOf(agent);
+    byModel[MODEL_TIERS.includes(tier) ? tier : 'sonnet']++;
+  }
+  const table = (budgetCfg && budgetCfg.cost_per_dispatch_usd) || DEFAULT_CONFIG.budget.cost_per_dispatch_usd;
+  let estUsd = 0;
+  for (const tier of MODEL_TIERS) estUsd += byModel[tier] * (Number.isFinite(table[tier]) ? table[tier] : 0);
+  return { count, byModel, byAgent, est_usd: Math.round(estUsd * 100) / 100 };
+}
+
+/** Read `model:` from agents/<name>.md frontmatter; sonnet when absent/unreadable. */
+export function agentModelResolver(agentsDir) {
+  const cache = new Map();
+  return (agent) => {
+    if (cache.has(agent)) return cache.get(agent);
+    let tier = 'sonnet';
+    if (AGENT_NAME_RE.test(agent)) {
+      const raw = readFileSoft(path.join(agentsDir, `${agent}.md`));
+      const m = raw === null ? null : /^model:\s*([a-z0-9-]+)/m.exec(raw.slice(0, 2048));
+      if (m && MODEL_TIERS.includes(m[1])) tier = m[1];
+    }
+    cache.set(agent, tier);
+    return tier;
+  };
+}
+
+/** One line: "budget: 3/12 iterations · 5/24 dispatches (2 sonnet · 1 opus) · ~$2.10 est · 600/21600s active · ≤3 parallel". */
+export function budgetLine(state, eff, stats) {
+  const tiers = MODEL_TIERS.filter((t) => stats.byModel[t] > 0).map((t) => `${stats.byModel[t]} ${t}`).join(' · ');
+  return (
+    `budget: ${state.iteration}/${eff.shift.max_iterations} iterations · ${stats.count}/${eff.budget.max_dispatches_per_shift} dispatches` +
+    `${tiers ? ` (${tiers})` : ''} · ~$${stats.est_usd.toFixed(2)} est · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active · ≤${eff.budget.max_parallel_subagents} parallel`
+  );
 }
 
 /** The mechanical HANDOFF skeleton (§4.3 shape, exact stamp grammar). Used by the
@@ -603,12 +762,35 @@ export function resolvePaths() {
     config: process.env.LOOPWRIGHT_LOOP_CONFIG || path.join(here(), 'loop-config.json'),
     stateMd: process.env.LOOPWRIGHT_STATE_MD || path.join(cd, 'STATE.md'),
     tasksMd: process.env.LOOPWRIGHT_TASKS_MD || path.join(cd, 'TASKS.md'),
-    handoffMd: process.env.LOOPWRIGHT_HANDOFF_MD || path.join(cd, 'HANDOFF.md'),
+    handoffMd: process.env.LOOPWRIGHT_HANDOFF_MD || null, // null ⇒ per-operator, see handoffPathFor
     findingsMd: process.env.LOOPWRIGHT_FINDINGS_MD || path.join(cd, 'FINDINGS.md'),
     ledger: process.env.LOOPWRIGHT_LEDGER || path.join(cd, 'ledger', 'events.jsonl'),
     runtimeDir: process.env.LOOPWRIGHT_RUNTIME_DIR || path.join(cd, '.runtime'),
+    anchorMd: process.env.LOOPWRIGHT_ANCHOR_MD || path.join(process.env.LOOPWRIGHT_RUNTIME_DIR || path.join(cd, '.runtime'), 'anchor.md'),
     projectDir: defaultProjectDir(),
+    agentsDir: process.env.LOOPWRIGHT_AGENTS_DIR || path.join(cd, 'agents'),
   };
+}
+
+/** G5: the handoff is PER OPERATOR and git-ignored — .runtime/handoff/<operator>.md —
+ * so four operators on four branches never overwrite one shared HANDOFF.md.
+ * LOOPWRIGHT_HANDOFF_MD (paths.handoffMd) overrides for tests/one-off layouts. */
+export function handoffPathFor(paths, operator) {
+  if (paths.handoffMd) return paths.handoffMd;
+  return path.join(paths.runtimeDir, 'handoff', `${slugify(operator) || 'unknown'}.md`);
+}
+
+/** Operator whose handoff we read/write: the open (or last) shift's, else resolved. */
+function handoffOperator(state, paths) {
+  return state.operator || resolveOperator({ projectDir: paths.projectDir });
+}
+
+/** Ledger-friendly form of a handoff path: `.runtime/handoff/<op>.md` when it lives
+ * under the runtime dir, else the path as given (an explicit override). */
+function handoffPathForLedger(paths, handoffMd) {
+  const rel = path.relative(paths.runtimeDir, handoffMd);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return path.posix.join('.runtime', ...rel.split(path.sep));
+  return handoffMd;
 }
 
 function sessionId() {
@@ -616,7 +798,7 @@ function sessionId() {
 }
 
 function envelope(state, verb) {
-  return { run: state.run_id, shift: state.shift_id, session: sessionId(), actor: `cli:${verb}` };
+  return { run: state.run_id, shift: state.shift_id, session: sessionId(), actor: `cli:${verb}`, branch: state.branch ?? null };
 }
 
 // The scan root for orphan-temp work: the directory loop.json lives in — in a real
@@ -675,11 +857,30 @@ function ensureRunStarted(state, paths, verb) {
   return readLedger(paths.ledger);
 }
 
+/** Current git HEAD of the project, or null (not a repo / git missing). Fail-soft. */
+function gitHeadSoft(cwd) {
+  try {
+    const out = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return /^[0-9a-f]{7,40}$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Open a new shift: shift_started event FIRST, then the returned state carries the
- * reset per-shift fields. Watermarks/approvals are never touched (§4.1.2). */
+ * reset per-shift fields. Milestone/approval watermarks are never touched (§4.1.2).
+ * The ONE exception (G4): the journal watermark `last_commit_sha` is moved to the
+ * current HEAD (recorded as `shift_started.head`) so commits humans made between
+ * shifts are never diffed by journal-integrity — only this shift's commits are. */
 function openShift(state, config, paths, now, { operator, mode, implicit, budgetOverride, verb }) {
-  const seq = (state.run_totals && Number.isFinite(state.run_totals.shifts) ? state.run_totals.shifts : 0) + 1;
-  const shiftId = shiftIdFromSeq(seq);
+  const runSeq = (state.run_totals && Number.isFinite(state.run_totals.shifts) ? state.run_totals.shifts : 0) + 1;
+  const branch = gitBranchSoft(paths.projectDir);
+  // G13: branch-keyed id, sequence per branch, never reusing an id the (possibly
+  // merged-in) ledger already holds. Without a branch: the legacy run-wide s-NNN.
+  const minted = mintShiftId(readLedger(paths.ledger), branch, runSeq);
+  const shiftId = minted.id;
+  const seq = minted.seq;
+  const head = gitHeadSoft(paths.projectDir);
   // shift.* overrides are per-shift and reset here; run.* extensions granted via
   // --extend-budget persist across shift starts (or the refusal→extend→restart
   // flow of §4.1.4 could never converge).
@@ -692,15 +893,17 @@ function openShift(state, config, paths, now, { operator, mode, implicit, budget
   const effShift = effectiveBudget(config, { budget_override: finalOverride }).shift;
   appendEvent(
     paths.ledger,
-    { run: state.run_id, shift: shiftId, session: sessionId(), actor: `cli:${verb}` },
+    { run: state.run_id, shift: shiftId, session: sessionId(), actor: `cli:${verb}`, branch },
     'shift_started',
-    { seq, operator, mode, budget: effShift, implicit: implicit === true },
+    { seq, operator, mode, branch, budget: effShift, implicit: implicit === true, ...(head ? { head } : {}) },
   );
   return {
     ...state,
+    ...(head ? { last_commit_sha: head, journal_dirty: false } : {}),
     shift_id: shiftId,
     shift_seq: seq,
     operator,
+    branch,
     mode,
     iteration: 0,
     started_at: now,
@@ -712,7 +915,7 @@ function openShift(state, config, paths, now, { operator, mode, implicit, budget
     shift_ended: false,
     budget: { ...effShift },
     budget_override: finalOverride,
-    run_totals: { ...state.run_totals, shifts: seq },
+    run_totals: { ...state.run_totals, shifts: runSeq },
   };
 }
 
@@ -745,7 +948,8 @@ function maybeRotate(state, config, paths) {
  * (§4.1.5, §4.3). Fail-soft: a handoff problem must not abort the shift close. */
 function writeBackfillHandoff(state, config, paths, now, { kind, endReason, shiftOpen, verb }) {
   try {
-    const existing = readFileSoft(paths.handoffMd);
+    const handoffMd = handoffPathFor(paths, handoffOperator(state, paths));
+    const existing = readFileSoft(handoffMd);
     if (existing !== null && !canOverwriteHandoff(existing, state.shift_id)) {
       process.stderr.write(`loop-state: HANDOFF.md for ${state.shift_id} is authored — ${kind} write skipped (stamp guard)\n`);
       return false;
@@ -784,8 +988,9 @@ function writeBackfillHandoff(state, config, paths, now, { kind, endReason, shif
       runBudgetLine: `${state.run_totals.shifts} shifts · ${state.run_totals.iterations + state.iteration} iterations · ${state.run_totals.active_seconds + state.active_seconds} s active (run ceilings: ${runCeilingsText(eff.run)})`,
       nowIso: isoFromSec(now),
     });
-    appendEvent(paths.ledger, envelope(state, verb), 'handoff_written', { shift: state.shift_id, kind });
-    atomicWriteFileSync(paths.handoffMd, text);
+    appendEvent(paths.ledger, envelope(state, verb), 'handoff_written', { shift: state.shift_id, kind, path: handoffPathForLedger(paths, handoffMd) });
+    atomicWriteFileSync(handoffMd, text);
+    process.stdout.write(`${kind} handoff written → ${handoffMd}\n`);
     return true;
   } catch (e) {
     process.stderr.write(`loop-state: ${kind} handoff skipped: ${e.message}\n`);
@@ -906,7 +1111,7 @@ function cmdInit(args, paths, config, now) {
 }
 
 function cmdStartShift(args, paths, config, now) {
-  let state = readState(paths.loopJson, paths.ledger, config, now);
+  let state = readState(paths.loopJson, paths.ledger, config, now, { branch: () => gitBranchSoft(paths.projectDir) });
   ensureRunStarted(state, paths, 'start-shift');
   const operator = resolveOperator({ flag: getFlag(args, '--operator'), projectDir: paths.projectDir });
   const mode = getFlag(args, '--mode') || 'interactive';
@@ -954,7 +1159,9 @@ function cmdStartShift(args, paths, config, now) {
   state = openShift(state, config, paths, now, { operator, mode, implicit: false, budgetOverride, verb: 'start-shift' });
   writeState(paths.loopJson, state);
   const ovText = budgetOverride ? ` · budget override ${JSON.stringify(budgetOverride)}` : '';
+  const effNew = effectiveBudget(config, state);
   process.stdout.write(`shift ${state.shift_id} started (operator ${operator}, mode ${mode})${ovText}\n`);
+  process.stdout.write(budgetLine(state, effNew, dispatchStats([], state.shift_id, effNew.budget)) + ' — ceilings: hooks/loop-config.json (Stop hook + subagent-context.mjs enforce)\n');
   process.exit(0);
 }
 
@@ -981,14 +1188,14 @@ function cmdEndShift(args, paths, config, now) {
 function cmdExtendBudget(args, paths, config, now) {
   const idx = args.indexOf('--extend-budget');
   const spec = args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : '';
-  const m = /^(shift|run)\.([a-z_]+)=(-?\d+(?:\.\d+)?)$/.exec(spec.trim());
+  const m = /^(shift|run|budget)\.([a-z_]+)=(-?\d+(?:\.\d+)?)$/.exec(spec.trim());
   if (!m) {
-    process.stderr.write('loop-state: usage: --extend-budget <shift|run>.<key>=<number>  (e.g. shift.max_iterations=60)\n');
+    process.stderr.write('loop-state: usage: --extend-budget <shift|run|budget>.<key>=<number>  (e.g. shift.max_iterations=20, budget.max_dispatches_per_shift=40)\n');
     process.exit(1);
   }
   const [, scope, key, valueRaw] = m;
   const value = Number(valueRaw);
-  if (!(key in DEFAULT_CONFIG[scope])) {
+  if (!(key in DEFAULT_CONFIG[scope]) || typeof DEFAULT_CONFIG[scope][key] !== 'number') {
     process.stderr.write(`loop-state: unknown budget key ${scope}.${key} (known: ${Object.keys(DEFAULT_CONFIG[scope]).join(', ')})\n`);
     process.exit(1);
   }
@@ -1024,13 +1231,76 @@ function cmdApprove(args, paths, config, now) {
 }
 
 // SP7/F6 semantics carried from v2 verbatim: default sha is `git write-tree` (the
-// STAGED tree — callers `git add -A` first), NOT HEAD^{tree}: at verify time HEAD
-// is still the previous commit, so HEAD^{tree} would mismatch on every slice.
+// STAGED tree), NOT HEAD^{tree}: at verify time HEAD is still the previous commit, so
+// HEAD^{tree} would mismatch on every slice.
+//
+// G9: staging is PATHSPEC-scoped, never `git add -A`. `--paths <p...>` stages exactly
+// those paths (`git add -- <p...>`) and then refuses to stamp if the index holds anything
+// outside them — a teammate's dirty file, a stray `.env.local`, an un-ignored loop.json —
+// naming each foreign file and the `git restore --staged` that clears it. Without
+// `--paths` the staged set is taken as-is, but the always-foreign set (secrets, per-machine
+// state) is still refused.
+
+// Paths that must never ride into a slice commit whatever the pathspec says.
+export const ALWAYS_FOREIGN = Object.freeze([
+  /(^|\/)\.env(\.[^/]*)?$/, // .env, .env.local, .env.production — never `.env.example`
+  /(^|\/)\.claude\/loop\.json$/,
+  /(^|\/)\.claude\/\.runtime\//,
+]);
+
+/** Pure core of the G9 check: `staged` = every staged path, `inScope` = the subset git
+ * matched against the task pathspec (null ⇒ no pathspec given). Returns the foreign list. */
+export function foreignStagedPaths(staged, inScope = null) {
+  const scope = inScope === null ? null : new Set(inScope);
+  const foreign = [];
+  for (const p of staged) {
+    if (!p) continue;
+    if (p.endsWith('.env.example') || p.endsWith('.env.sample')) continue;
+    const always = ALWAYS_FOREIGN.some((re) => re.test(p));
+    if (always || (scope !== null && !scope.has(p))) foreign.push(p);
+  }
+  return foreign;
+}
+
+function gitLines(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    .split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
 function cmdSetVerifiedTree(args, paths, config, now) {
   const idx = args.indexOf('--set-verified-tree');
   let sha = args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : '';
+  const task = getFlag(args, '--task') || null;
+  const tier = getFlag(args, '--tier') || null;
+  // --paths consumes every following token up to the next --flag.
+  let pathspec = null;
+  const pi = args.indexOf('--paths');
+  if (pi >= 0) {
+    pathspec = [];
+    for (let k = pi + 1; k < args.length && !args[k].startsWith('--'); k++) pathspec.push(args[k]);
+    if (!pathspec.length) {
+      process.stderr.write('loop-state: --paths needs at least one path (the files this task touched)\n');
+      process.exit(1);
+      return;
+    }
+  }
   if (!sha) {
     try {
+      if (pathspec) execFileSync('git', ['add', '--', ...pathspec], { cwd: paths.projectDir, stdio: ['ignore', 'pipe', 'pipe'] });
+      const staged = gitLines(paths.projectDir, ['diff', '--cached', '--name-only']);
+      const inScope = pathspec ? gitLines(paths.projectDir, ['diff', '--cached', '--name-only', '--', ...pathspec]) : null;
+      const foreign = foreignStagedPaths(staged, inScope);
+      if (foreign.length) {
+        process.stderr.write(
+          `loop-state: REFUSED to stamp — the index holds ${foreign.length} file(s) outside this task's pathspec` +
+            `${pathspec ? '' : ' (always-foreign set; pass --paths to scope the whole index)'}:\n` +
+            foreign.map((f) => `  - ${f}`).join('\n') + '\n' +
+            `Unstage them (git restore --staged -- ${foreign.join(' ')}) or add them to --paths if they are really part of ${task || 'this task'}. Never git add -A.\n`,
+        );
+        process.exit(1);
+        return;
+      }
+      if (!pathspec) process.stderr.write('loop-state: note: no --paths given — the staged set was not checked against the task scope\n');
       sha = execFileSync('git', ['write-tree'], { cwd: paths.projectDir, encoding: 'utf8' }).trim();
     } catch (e) {
       process.stderr.write(`loop-state: could not resolve write-tree: ${e.message}\n`);
@@ -1038,12 +1308,12 @@ function cmdSetVerifiedTree(args, paths, config, now) {
       return;
     }
   }
-  const task = getFlag(args, '--task') || null;
-  const tier = getFlag(args, '--tier') || null;
   let state = readState(paths.loopJson, paths.ledger, config, now);
-  appendEvent(paths.ledger, envelope(state, 'set-verified-tree'), 'slice_verified', { task, tier, tree_sha: sha });
+  const data = { task, tier, tree_sha: sha };
+  if (pathspec) data.paths = pathspec;
+  appendEvent(paths.ledger, envelope(state, 'set-verified-tree'), 'slice_verified', data);
   writeState(paths.loopJson, setVerifiedTreeSha(state, sha));
-  process.stdout.write(`verified_tree_sha set (${sha}).\n`);
+  process.stdout.write(`verified_tree_sha set (${sha})${pathspec ? ` — staged: ${pathspec.join(' ')}` : ''}.\n`);
   process.exit(0);
 }
 
@@ -1123,11 +1393,12 @@ function cmdRecordHandoff(args, paths, config, now) {
   }
   const state = readState(paths.loopJson, paths.ledger, config, now);
   if (kind === 'authored') {
-    if (!existsSync(paths.handoffMd)) {
-      process.stderr.write(`loop-state: ${paths.handoffMd} not found — author the handoff first (template inside .claude/HANDOFF.md)\n`);
+    const handoffMd = handoffPathFor(paths, handoffOperator(state, paths));
+    if (!existsSync(handoffMd)) {
+      process.stderr.write(`loop-state: ${handoffMd} not found — author the handoff there first (template + pointer in .claude/HANDOFF.md)\n`);
       process.exit(1);
     }
-    appendEvent(paths.ledger, envelope(state, 'record-handoff'), 'handoff_written', { shift: state.shift_id, kind: 'authored' });
+    appendEvent(paths.ledger, envelope(state, 'record-handoff'), 'handoff_written', { shift: state.shift_id, kind: 'authored', path: handoffPathForLedger(paths, handoffMd) });
     process.stdout.write(`handoff recorded (authored, shift ${state.shift_id}). Now run --end-shift --reason <r> to close the shift.\n`);
     process.exit(0);
   }
@@ -1279,6 +1550,20 @@ function doctorReport(paths, config, now, repair) {
     /* no sessions dir yet — fine */
   }
 
+  // 6a. G13: shift ids started more than once (pre-branch-keyed ledgers merged from
+  // two machines both minted s-002). History is append-only — reported, never
+  // rewritten; new ids are minted past every existing one, so it cannot recur.
+  for (const [id, starts] of Object.entries(rep.shift_starts || {})) {
+    if (starts.length < 2) continue;
+    issues++;
+    const who = starts.map((s) => `${s.operator || '?'}@${s.branch || '?'} ${s.ts || '?'}`).join(' / ');
+    lines.push(`doctor: shift id ${id} was started ${starts.length}× (${who}) — duplicate from a merged ledger; history kept as-is, --shifts lists both, new shifts mint branch-keyed ids past it`);
+  }
+  // 6b. G13: open shifts on OTHER branches (informational — theirs to close).
+  for (const os of partitionOpenShifts(rep, gitBranchSoft(paths.projectDir)).foreign) {
+    lines.push(`doctor: shift ${os.id} is open on branch ${os.branch || '?'} (operator ${os.operator || '?'}) — not this branch's; its owner closes it`);
+  }
+
   // 6. Lease state (informational).
   if (state.lease_session) {
     const age = now - (state.lease_renewed_at || 0);
@@ -1331,10 +1616,12 @@ function cmdStatus(args, paths, config, now) {
   const board = rawBoard === null ? null : parseBoard(rawBoard);
   const openTasks = board && !board.error ? board.rows.filter((r) => !['done', 'dropped'].includes(r.status)) : [];
   const active = board && !board.error ? activeRow(board.rows) : null;
-  const handoffStamp = parseHandoffStamp(readFileSoft(paths.handoffMd) || '');
+  const handoffMd = handoffPathFor(paths, handoffOperator(state, paths));
+  const handoffStamp = parseHandoffStamp(readFileSoft(handoffMd) || '');
   const token = readApprovalToken(state.approval_token);
   const orphans = listOrphanTmp(scanRoot(paths));
   const unparseable = countUnparseableLines(paths.ledger);
+  const dispatches = dispatchStats(openLive ? readLedger(paths.ledger) : [], state.shift_id, eff.budget, agentModelResolver(paths.agentsDir));
 
   const json = {
     run: {
@@ -1348,11 +1635,13 @@ function cmdStatus(args, paths, config, now) {
       id: state.shift_id,
       seq: state.shift_seq,
       operator: state.operator,
+      branch: state.branch ?? null,
       mode: state.mode,
       open: openLive,
       iteration: state.iteration,
       active_seconds: state.active_seconds,
       budget: { ...eff.shift },
+      dispatches: { used: dispatches.count, ceiling: eff.budget.max_dispatches_per_shift, by_model: dispatches.byModel, est_usd: dispatches.est_usd, max_parallel: eff.budget.max_parallel_subagents },
       winddown_posted: state.winddown_posted === true,
       gate_winddown_posted: state.gate_winddown_posted === true,
     },
@@ -1366,8 +1655,9 @@ function cmdStatus(args, paths, config, now) {
       board_error: board ? board.error : 'TASKS.md not found',
     },
     handoff: handoffStamp && handoffStamp.kind
-      ? { shift: handoffStamp.shift, kind: handoffStamp.kind, written: handoffStamp.written, thin: handoffStamp.kind !== 'authored' }
+      ? { shift: handoffStamp.shift, kind: handoffStamp.kind, written: handoffStamp.written, thin: handoffStamp.kind !== 'authored', path: handoffMd }
       : null,
+    handoff_path: handoffMd,
     doctor: { orphan_tmp: orphans.length, ledger_unparseable: unparseable },
   };
 
@@ -1383,11 +1673,12 @@ function cmdStatus(args, paths, config, now) {
     [
       `run ${state.run_id} · ${totals.shifts} shifts · ${totals.iterations} iterations · ${totals.active_seconds}s active · ceilings: ${runCeilingsText(eff.run)} · headroom: ${exhausted ? `NO (${exhausted})` : 'yes'}`,
       openLive
-        ? `shift ${state.shift_id} (${state.operator || 'unknown'}, ${state.mode}) · open · iter ${state.iteration}/${eff.shift.max_iterations} · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active`
+        ? `shift ${state.shift_id} (${state.operator || 'unknown'}, ${state.mode}${state.branch ? `, branch ${state.branch}` : ''}) · open · iter ${state.iteration}/${eff.shift.max_iterations} · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active`
         : `shift: none open${state.shift_id ? ` (last: ${state.shift_id})` : ''} — session-boot or --start-shift opens one`,
+      ...(openLive ? [budgetLine(state, eff, dispatches)] : []),
       `gate: ${state.milestone_gate} · token: ${tokenText}`,
       `tasks: ${openTasks.length} open · active: ${active ? `${active.id} (${active.status}) — next: ${active.next_step}` : '(none)'}`,
-      `handoff: ${json.handoff ? `${json.handoff.shift} · ${json.handoff.kind}${json.handoff.thin ? ' (thin — not authored)' : ''} · ${json.handoff.written}` : '(none yet)'}`,
+      `handoff: ${json.handoff ? `${json.handoff.shift} · ${json.handoff.kind}${json.handoff.thin ? ' (thin — not authored)' : ''} · ${json.handoff.written}` : '(none yet)'} · path ${handoffMd}`,
       `doctor: ${orphans.length} orphan tmp · ${unparseable} unparseable ledger line(s)`,
     ].join('\n') + '\n',
   );
@@ -1440,6 +1731,17 @@ function cmdLogRoutine(args, paths, config, now) {
   process.exit(0);
 }
 
+/** --new-id F|L|D → prints one collision-free journal id (G5). Pure; no state touched. */
+function cmdNewId(args, now) {
+  const prefix = getFlag(args, '--new-id');
+  if (!ID_PREFIXES.includes(prefix)) {
+    process.stderr.write(`loop-state: usage: --new-id <${ID_PREFIXES.join('|')}>  (F = FINDINGS row, L = LEARNINGS line, D = DECISIONS line)\n`);
+    process.exit(1);
+  }
+  process.stdout.write(mintId(prefix, now) + '\n');
+  process.exit(0);
+}
+
 function cmdCompleteRun(paths, config, now) {
   const state = readState(paths.loopJson, paths.ledger, config, now);
   appendEvent(paths.ledger, envelope(state, 'complete-run'), 'run_completed', {});
@@ -1451,13 +1753,14 @@ const USAGE = `Usage: node loop-state.mjs <verb>
   --init [--operator X]                          start the run (run_started + shift s-001)
   --start-shift [--operator X] [--mode M] [--budget-iters N] [--budget-sec S]
   --end-shift [--reason ${END_REASONS.join('|')}]
-  --extend-budget <shift|run>.<key>=<value> [--operator X]
+  --extend-budget <shift|run|budget>.<key>=<value> [--operator X]
   --approve [token] [--operator X]
-  --set-verified-tree [sha] [--task T#] [--tier T0..T3]
+  --set-verified-tree [sha] [--task T#] [--tier T0..T3] [--paths <p...>]   stage the pathspec + stamp; refuses foreign staged files
   --task new --title "…" [--milestone M#] [--next "…"]
   --task <T#> --to <${STATUSES.join('|')}> [--next "…"]
   --record-handoff [--kind authored|auto-checkpoint]
-  --status [--json]
+  --new-id <F|L|D>                               mint a collision-free FINDINGS/LEARNINGS/DECISIONS id
+  --status [--json]                              (also prints this operator's handoff path)
   --shifts
   --doctor [--repair]
   --log-routine <name>
@@ -1483,6 +1786,7 @@ function cli() {
   if (args.includes('--shifts')) return cmdShifts(paths, config, now);
   if (args.includes('--log-routine')) return cmdLogRoutine(args, paths, config, now);
   if (args.includes('--complete-run')) return cmdCompleteRun(paths, config, now);
+  if (args.includes('--new-id')) return cmdNewId(args, now);
 
   process.stdout.write(USAGE);
   process.exit(0);

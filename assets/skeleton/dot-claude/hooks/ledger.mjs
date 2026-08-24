@@ -5,9 +5,14 @@
 // Contract (§2.1): `.claude/ledger/events.jsonl` — one JSON object per line, ≤4 KB,
 // one complete line per single appendFileSync call (torn lines are possible only on
 // power loss / fs corruption, and the reader tolerates them ANYWHERE, not just the
-// tail). The file is git-tracked with `merge=union` (.gitattributes), so the reader
-// also dedupes exact-duplicate lines — union merges can duplicate, replay must be
-// idempotent.
+// tail). The file is git-tracked with `merge=union` (the skeleton ships
+// `.claude/.gitattributes`), so the reader also dedupes exact-duplicate lines — union
+// merges can duplicate, replay must be idempotent.
+//
+// Multi-dev (G13): every envelope carries `branch` (the git branch the writer was on,
+// or null). Shift IDs are branch-keyed (`s-<branch-slug>-NNN`), so two operators on
+// two branches never mint the same shift; replay keeps one open shift PER BRANCH and
+// `open_shift` is the most recently started one (callers filter by branch).
 //
 // Precedence contract (§1.2): markdown wins for INTENT, this ledger wins for HISTORY
 // and COUNTERS, loop.json wins over nothing (it is a disposable cache rebuilt by
@@ -70,9 +75,9 @@ export function isoNow(date = new Date()) {
 
 /**
  * @param {string} ledgerPath  path to events.jsonl
- * @param {object} envelopeFields  {run, shift, session, actor, ts?} — shift may be
+ * @param {object} envelopeFields  {run, shift, session, actor, branch?, ts?} — shift may be
  *   null pre-shift; session is the hook/CLI session id or "cli"; actor is
- *   "hook:<name>" | "cli:<verb>" | "upgrade".
+ *   "hook:<name>" | "cli:<verb>" | "upgrade"; branch is the writer's git branch or null.
  * @param {string} event  must be in EVENTS (unknown → throw: writers are strict)
  * @param {object} data   event payload per §2.2
  * @returns the appended envelope object
@@ -88,6 +93,7 @@ export function appendEvent(ledgerPath, envelopeFields, event, data = {}) {
     shift: f.shift ?? null,
     session: f.session || 'cli',
     actor: f.actor || 'cli',
+    branch: f.branch ?? null,
     event,
     data: data && typeof data === 'object' ? data : {},
   };
@@ -196,10 +202,12 @@ export function replay(events) {
     shift_history: [], // rows per §2.2 ledger_rotated.carried.shift_history
     task_latest: {}, // task → last {to, from, next_step, ts, title, milestone}
     last_handoff: null, // {shift, kind, ts} — /status renders thin/backfilled flag from this
+    parked_shifts: {}, // G13: open shifts on OTHER branches (id → shift row) — never closed by a foreign shift_started
+    shift_starts: {}, // G13: shift id → [{ts, operator, branch}] — --doctor flags ids started more than once (post-merge collision)
   };
 
-  const closeOpenShift = (ev, reason, totals) => {
-    const os = state.open_shift;
+  const closeOpenShift = (ev, reason, totals, which = null) => {
+    const os = which || state.open_shift;
     const row = {
       shift: (os && os.id) || (ev && ev.shift) || null,
       seq: os ? os.seq : null,
@@ -216,7 +224,8 @@ export function replay(events) {
     state.run_totals.shifts += 1;
     state.run_totals.iterations += row.iterations || 0;
     state.run_totals.active_seconds += row.active_seconds || 0;
-    state.open_shift = null;
+    if (which && which !== state.open_shift) delete state.parked_shifts[which.id];
+    else state.open_shift = null;
   };
 
   for (const ev of events) {
@@ -245,12 +254,26 @@ export function replay(events) {
         break;
       case 'shift_started': {
         // Protocol says a shift_ended always precedes the next shift_started; a lost
-        // (torn) shift_ended line must not wedge replay — close defensively.
-        if (state.open_shift) closeOpenShift(ev, 'unknown', null);
+        // (torn) shift_ended line must not wedge replay — close defensively. G13: a
+        // shift started on ANOTHER branch (union-merged in) is a sibling, not a
+        // successor — park the current one instead of closing it.
+        const branch = ev.branch ?? data.branch ?? null;
+        if (state.open_shift) {
+          const cur = state.open_shift;
+          if (cur.branch && branch && cur.branch !== branch) state.parked_shifts[cur.id] = cur;
+          else closeOpenShift(ev, 'unknown', null);
+        }
+        if (ev.shift) {
+          if (!state.shift_starts[ev.shift]) state.shift_starts[ev.shift] = [];
+          state.shift_starts[ev.shift].push({ ts: ev.ts || null, operator: data.operator || null, branch });
+        }
+        if (ev.shift && state.parked_shifts[ev.shift]) delete state.parked_shifts[ev.shift];
+        if (data.head) state.last_commit_sha = data.head; // G4: journal watermark bootstraps at shift start
         state.open_shift = {
           id: ev.shift || null,
           seq: Number.isFinite(data.seq) ? data.seq : null,
           operator: data.operator || null,
+          branch,
           mode: data.mode || 'interactive',
           implicit: data.implicit === true,
           started: ev.ts || null,
@@ -264,9 +287,12 @@ export function replay(events) {
         };
         break;
       }
-      case 'shift_ended':
-        closeOpenShift(ev, data.reason || 'manual', data);
+      case 'shift_ended': {
+        const parked = ev.shift && state.parked_shifts[ev.shift];
+        if (parked && !(state.open_shift && state.open_shift.id === ev.shift)) closeOpenShift(ev, data.reason || 'manual', data, parked);
+        else closeOpenShift(ev, data.reason || 'manual', data);
         break;
+      }
       case 'iteration': {
         const os = state.open_shift;
         if (os && ev.shift === os.id) {

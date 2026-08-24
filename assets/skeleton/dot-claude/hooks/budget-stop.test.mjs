@@ -5,13 +5,14 @@
 // secondary-mode no-writes, per-Stop iteration events.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { freshState, nowSec } from './loop-state.mjs';
+import { ghCommand, prApproval } from './budget-stop.mjs';
 import { readLedger } from './ledger.mjs';
 
 const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), 'budget-stop.mjs');
@@ -57,6 +58,7 @@ function runHook(dir, { loopJson, stateMd, config, stdin = '{}', extraEnv = {} }
       LOOPWRIGHT_LOOP_CONFIG: configPath,
       LOOPWRIGHT_STATE_MD: stateMdPath,
       LOOPWRIGHT_LEDGER: ledgerFile,
+      LOOPWRIGHT_GH_BIN: 'off', // G3: never touch a real gh/network from tests; PR tests override with a fake
       ...extraEnv,
     },
   });
@@ -275,14 +277,14 @@ test('a token set BEFORE the box is ticked never pre-clears the future gate (v2 
   }
 });
 
-test('missing loop.json + empty ledger: fresh state, allow (fail-safe, never a crash)', () => {
+test('missing loop.json + empty ledger: no shift ever opened → allow, INERT (nothing written, never a crash)', () => {
   const dir = tmpDir();
   try {
-    const { status, stdout, finalState } = runHook(dir, { stateMd: '# STATE\n' });
+    const { status, stdout, finalState, ledgerFile } = runHook(dir, { stateMd: '# STATE\n' });
     assert.equal(status, 0);
     assert.ok(!stdout.includes('"decision":"block"'));
-    assert.equal(finalState.schema, 3, 'materialized state is schema 3');
-    assert.equal(finalState.iteration, 1);
+    assert.equal(finalState, null, 'G4: a Stop before /start must not materialize loop.json (it would make --init refuse)');
+    assert.equal(eventsOf(ledgerFile).length, 0, 'no iteration metered outside a shift');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -637,6 +639,244 @@ test('LOOPWRIGHT_HOOKS=0: exits 0 with greppable stderr and touches nothing', ()
     assert.ok(!stdout.includes('"decision":"block"'));
     assert.match(stderr, /LOOPWRIGHT_HOOKS=0/);
     assert.equal(readFileSync(path.join(dir, 'loop.json'), 'utf8'), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G10 — journal integrity rides the Stop hook (one git check per turn)
+// ---------------------------------------------------------------------------
+
+function gitRepo(dir) {
+  const g = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  g(['init', '-q']);
+  g(['config', 'user.email', 't@example.com']);
+  g(['config', 'user.name', 'T']);
+  g(['config', 'commit.gpgsign', 'false']);
+  mkdirSync(path.join(dir, '.claude'), { recursive: true });
+  writeFileSync(path.join(dir, '.claude', 'PROGRESS.md'), '# P\n', 'utf8');
+  writeFileSync(path.join(dir, 'code.txt'), 'v0\n', 'utf8');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init']);
+  return g;
+}
+
+test('Stop hook: un-journaled commit during a live shift → one block with the fake-progress reason, iteration still counted, then the one-shot allows', () => {
+  const dir = tmpDir();
+  try {
+    const g = gitRepo(dir);
+    const before = g(['rev-parse', 'HEAD']);
+    writeFileSync(path.join(dir, 'code.txt'), 'v1\n', 'utf8');
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'feat: code only']);
+    const now = nowSec();
+    const first = runHook(dir, {
+      loopJson: baseState(now, { last_commit_sha: before }),
+      stateMd: '# STATE\n',
+      stdin: JSON.stringify({ session_id: 'sid-1' }),
+      extraEnv: { LOOPWRIGHT_PROJECT_DIR: dir },
+    });
+    assert.equal(first.status, 0);
+    const parsed = JSON.parse(first.stdout);
+    assert.equal(parsed.decision, 'block');
+    assert.match(parsed.reason, /fake progress/i);
+    assert.equal(first.finalState.iteration, 2, 'the Stop still counts as an iteration');
+    assert.equal(first.finalState.journal_dirty, true);
+    assert.equal(first.finalState.last_commit_sha, before, 'watermark held back until the journal catches up');
+    assert.equal(eventsOf(first.ledgerFile, 'slice_committed').length, 1);
+    // Re-invocation after the block: one-shot, allowed.
+    const second = runHook(dir, {
+      stdin: JSON.stringify({ session_id: 'sid-1', stop_hook_active: true }),
+      extraEnv: { LOOPWRIGHT_PROJECT_DIR: dir },
+    });
+    assert.ok(!second.stdout.includes('"decision":"block"'), `one-shot violated: ${second.stdout}`);
+    // Journal catches up: watermark advances, no block.
+    writeFileSync(path.join(dir, '.claude', 'PROGRESS.md'), '# P\n- did it\n', 'utf8');
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'chore: journal']);
+    const third = runHook(dir, { stdin: JSON.stringify({ session_id: 'sid-1' }), extraEnv: { LOOPWRIGHT_PROJECT_DIR: dir } });
+    assert.ok(!third.stdout.includes('"decision":"block"'));
+    assert.equal(third.finalState.last_commit_sha, g(['rev-parse', 'HEAD']));
+    assert.equal(third.finalState.journal_dirty, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stop hook: shift ended → a later human commit is never checked (no block, nothing written)', () => {
+  const dir = tmpDir();
+  try {
+    const g = gitRepo(dir);
+    const before = g(['rev-parse', 'HEAD']);
+    writeFileSync(path.join(dir, 'code.txt'), 'human\n', 'utf8');
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'fix: human, no shift']);
+    const now = nowSec();
+    const res = runHook(dir, {
+      loopJson: baseState(now, { shift_ended: true, last_commit_sha: before }),
+      stateMd: '# STATE\n',
+      extraEnv: { LOOPWRIGHT_PROJECT_DIR: dir },
+    });
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), '');
+    assert.equal(res.finalState.last_commit_sha, before, 'nothing written');
+    assert.equal(eventsOf(res.ledgerFile).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G3: delivery.mode=pr — a GitHub PR approval satisfies the milestone gate
+// ---------------------------------------------------------------------------
+
+const FAKE_GH = `
+const out = process.env.FAKE_GH_JSON || '';
+if (process.env.FAKE_GH_FAIL) { process.stderr.write('no pull requests found for branch\\n'); process.exit(1); }
+process.stdout.write(out);
+`;
+
+function fakeGh(dir, json, extra = {}) {
+  const script = path.join(dir, 'fake-gh.mjs');
+  writeFileSync(script, FAKE_GH, 'utf8');
+  return {
+    LOOPWRIGHT_GH_BIN: JSON.stringify([process.execPath, script]),
+    FAKE_GH_JSON: json ? JSON.stringify(json) : '',
+    ...extra,
+  };
+}
+
+const APPROVED = {
+  number: 42, url: 'https://example.invalid/pr/42', reviewDecision: 'APPROVED', headRefOid: 'deadbeef01',
+  reviews: [{ state: 'COMMENTED', author: { login: 'bob' } }, { state: 'APPROVED', author: { login: 'alice' } }],
+};
+
+test('ghCommand: off => null; unset => gh; JSON array => argv; bare => [bare]', () => {
+  assert.equal(ghCommand({ LOOPWRIGHT_GH_BIN: 'off' }), null);
+  assert.deepEqual(ghCommand({}), ['gh']);
+  assert.deepEqual(ghCommand({ LOOPWRIGHT_GH_BIN: '["node","x.mjs"]' }), ['node', 'x.mjs']);
+  assert.deepEqual(ghCommand({ LOOPWRIGHT_GH_BIN: '/usr/local/bin/gh' }), ['/usr/local/bin/gh']);
+});
+
+test('prApproval: a missing gh binary degrades to {approved:false, error} — never throws', () => {
+  const r = prApproval({ cwd: tmpdir(), env: { LOOPWRIGHT_GH_BIN: 'definitely-not-a-real-binary-xyz' } });
+  assert.equal(r.approved, false);
+  assert.match(r.error, /not runnable/);
+});
+
+test('[pr] pending gate + PR APPROVED => gate cleared, approval_consumed{source:pr_review, operator github:<login>}, head remembered', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { status, stdout, stderr, finalState, ledgerFile } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: fakeGh(dir, APPROVED),
+    });
+    assert.equal(status, 0);
+    assert.ok(!stdout.includes('"decision":"block"'), `expected allow, got: ${stdout}`);
+    assert.match(stderr, /approved by github:alice: PR #42 @ deadbeef01/);
+    assert.equal(finalState.milestone_gate, 'clear');
+    assert.equal(finalState.pr_approval_head, 'deadbeef01');
+    const ev = eventsOf(ledgerFile, 'approval_consumed');
+    assert.equal(ev.length, 1);
+    assert.equal(ev[0].data.source, 'pr_review');
+    assert.equal(ev[0].data.operator, 'github:alice');
+    assert.equal(ev[0].data.pr, 42);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] PR not approved (REVIEW_REQUIRED) => still blocks, reason carries the PR clause + the local --approve path', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { stdout, stderr, finalState } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: fakeGh(dir, { ...APPROVED, reviewDecision: 'REVIEW_REQUIRED', reviews: [] }),
+    });
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.decision, 'block');
+    assert.match(parsed.reason, /--approve/);
+    assert.match(parsed.reason, /delivery\.mode=pr: a GitHub approval/);
+    assert.match(stderr, /no PR approval yet \(REVIEW_REQUIRED\)/);
+    assert.equal(finalState.milestone_gate, 'pending-approval');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] a PR approval already consumed for a previous gate (same head) is NOT reused', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { stdout, stderr } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0, pr_approval_head: 'deadbeef01' }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: fakeGh(dir, APPROVED),
+    });
+    assert.equal(JSON.parse(stdout).decision, 'block');
+    assert.match(stderr, /already used for a previous gate/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] PR approval never PRE-clears: a freshly ticked box (gate not yet pending) blocks once even when the PR is approved', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { stdout, finalState, ledgerFile } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'clear', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: fakeGh(dir, APPROVED),
+    });
+    assert.equal(JSON.parse(stdout).decision, 'block');
+    assert.equal(finalState.milestone_gate, 'pending-approval');
+    assert.equal(eventsOf(ledgerFile, 'approval_consumed').length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] gh absent / no PR => honest stderr, gate blocks exactly as before (local --approve still works)', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { stdout, stderr } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: fakeGh(dir, null, { FAKE_GH_FAIL: '1' }),
+    });
+    assert.equal(JSON.parse(stdout).decision, 'block');
+    assert.match(stderr, /no PR approval yet \(gh pr view failed: no pull requests found/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[trunk] delivery.mode=trunk never consults gh: an approved PR does not clear the gate', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { stdout, stderr } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'trunk' } },
+      extraEnv: fakeGh(dir, APPROVED),
+    });
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.decision, 'block');
+    assert.ok(!parsed.reason.includes('delivery.mode=pr'));
+    assert.ok(!/approved by github/.test(stderr));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

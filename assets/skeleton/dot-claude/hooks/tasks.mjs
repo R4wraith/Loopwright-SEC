@@ -228,6 +228,31 @@ export function upsertRow(board, row) {
 }
 
 /** Next free T# across BOTH the live table and the archive (ids are never reused). */
+// ---------------------------------------------------------------------------
+// Collision-free journal IDs (G5). F#/L#/D# used to be sequential — two branches
+// both appending "F7" collided on the ID and on the same tail line. Now:
+// `<prefix>-<yyyymmdd>-<4 hex>` (e.g. F-20260824-a3f9). The hex is random, so two
+// operators minting on the same day cannot collide (1/65536 per pair; --doctor is
+// not needed — a union merge simply keeps both rows). Legacy `F7` still parses.
+// ---------------------------------------------------------------------------
+
+export const ID_PREFIXES = Object.freeze(['F', 'L', 'D']);
+
+/** Regex source matching one journal ID of `prefix`: legacy `F12` or `F-20260824-a3f9`. */
+export function idPattern(prefix) {
+  return `${prefix}(?:\\d+|-\\d{8}-[0-9a-f]{4})`;
+}
+
+/** mintId('F', epochSec?, hex4?) → 'F-20260824-a3f9'. Pure when hex4 is given. */
+export function mintId(prefix, nowSec = Math.floor(Date.now() / 1000), hex4 = null) {
+  if (!ID_PREFIXES.includes(prefix)) throw new Error(`mintId: prefix must be one of ${ID_PREFIXES.join('/')}`);
+  const d = new Date(nowSec * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  const day = `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}`;
+  const hex = hex4 && /^[0-9a-f]{4}$/.test(hex4) ? hex4 : Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  return `${prefix}-${day}-${hex}`;
+}
+
 export function nextTaskId(board) {
   let max = 0;
   for (const r of [...board.rows, ...board.archiveRows]) {

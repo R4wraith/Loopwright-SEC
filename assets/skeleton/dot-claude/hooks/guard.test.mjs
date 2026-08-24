@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 import {
   isDestructive,
@@ -15,6 +17,16 @@ import {
   SAFE_VECTORS,
   DESTRUCTIVE_SECRET_VECTORS,
   SAFE_SECRET_VECTORS,
+  DELIVERY_CTX,
+  DELIVERY_DENY_VECTORS,
+  DELIVERY_ALLOW_VECTORS,
+  loadDeliveryConfig,
+  loadGuardRules,
+  parseGuardRules,
+  evaluateRules,
+  RULES_BLOCK_VECTORS,
+  RULES_WARN_VECTORS,
+  RULES_ALLOW_VECTORS,
 } from './guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -480,5 +492,244 @@ describe('isMain win32 casing (v2 defect pin) — case-mangled invocation still 
     } catch (e) {
       assert.fail(`expected exit 0 for benign command via case-mangled path; got exit ${e.status}: ${e.stderr}`);
     }
+  });
+});
+
+describe('G3 delivery rules — delivery.mode=pr keeps the agent off the base branch', () => {
+  const pr = (branch = 'feature/x', base = 'main') => ({ delivery: { mode: 'pr', base }, branch: () => branch });
+
+  for (const cmd of DELIVERY_DENY_VECTORS) {
+    test(`[pr] denies: ${cmd}`, () => {
+      const r = isDestructive(cmd, DELIVERY_CTX);
+      assert.equal(r.denied, true, `expected deny for: ${cmd}`);
+      assert.match(r.reason, /delivery\.mode=pr/);
+    });
+  }
+  for (const cmd of DELIVERY_ALLOW_VECTORS) {
+    test(`[pr] allows: ${cmd}`, () => {
+      assert.equal(isDestructive(cmd, DELIVERY_CTX).denied, false, `expected allow for: ${cmd}`);
+    });
+  }
+
+  test('[pr] base is configurable: master protected, main not', () => {
+    assert.equal(isDestructive('git push origin master', pr('feature/x', 'master')).denied, true);
+    assert.equal(isDestructive('git push origin main', pr('feature/x', 'master')).denied, false);
+  });
+
+  test('[pr] bare `git push` / `git push origin HEAD` while ON the base branch is denied', () => {
+    assert.equal(isDestructive('git push', pr('main')).denied, true);
+    assert.equal(isDestructive('git push origin HEAD', pr('main')).denied, true);
+    assert.equal(isDestructive('git push -u origin', pr('main')).denied, true);
+  });
+
+  test('[pr] `git merge` is denied on the base branch, allowed on a feature branch', () => {
+    assert.equal(isDestructive('git merge feature/y', pr('main')).denied, true);
+    assert.equal(isDestructive('git merge --no-ff feature/y', pr('main')).denied, true);
+    assert.equal(isDestructive('git merge origin/main', pr('feature/x')).denied, false);
+  });
+
+  test('[pr] unresolvable current branch fails CLOSED for push-current-branch and merge only', () => {
+    const unknown = { delivery: { mode: 'pr', base: 'main' }, branch: () => null };
+    assert.equal(isDestructive('git push', unknown).denied, true);
+    assert.equal(isDestructive('git merge x', unknown).denied, true);
+    assert.equal(isDestructive('git push origin feature/x', unknown).denied, false, 'explicit feature refspec needs no branch lookup');
+    assert.equal(isDestructive('git status', unknown).denied, false);
+  });
+
+  test('[pr] the branch resolver is only consulted when a rule needs it (no git spawn on plain commands)', () => {
+    let calls = 0;
+    const ctx = { delivery: { mode: 'pr', base: 'main' }, branch: () => { calls++; return 'feature/x'; } };
+    isDestructive('npm test', ctx);
+    isDestructive('git push origin feature/x', ctx);
+    isDestructive('git push origin main', ctx);
+    assert.equal(calls, 0);
+    isDestructive('git push', ctx);
+    assert.equal(calls, 1);
+  });
+
+  test('[trunk] delivery rules are off: pushing/merging main is the trunk flow', () => {
+    const trunk = { delivery: { mode: 'trunk', base: 'main' }, branch: () => 'main' };
+    assert.equal(isDestructive('git push origin main', trunk).denied, false);
+    assert.equal(isDestructive('git merge feature/y', trunk).denied, false);
+    assert.equal(isDestructive('git push --force', trunk).denied, true, 'destructive rules stay on');
+  });
+
+  test('no ctx (library default) leaves the historical corpus untouched', () => {
+    assert.equal(isDestructive('git push origin main').denied, false);
+  });
+
+  test('loadDeliveryConfig: missing/garbage/unknown-mode => pr/main (safe default); trunk honoured', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'guard-delivery-'));
+    try {
+      assert.deepEqual(loadDeliveryConfig(path.join(dir, 'nope.json')), { mode: 'pr', base: 'main' });
+      writeFileSync(path.join(dir, 'bad.json'), '{not json', 'utf8');
+      assert.deepEqual(loadDeliveryConfig(path.join(dir, 'bad.json')), { mode: 'pr', base: 'main' });
+      writeFileSync(path.join(dir, 'weird.json'), JSON.stringify({ delivery: { mode: 'yolo', base: 'x y' } }), 'utf8');
+      assert.deepEqual(loadDeliveryConfig(path.join(dir, 'weird.json')), { mode: 'pr', base: 'main' });
+      writeFileSync(path.join(dir, 'trunk.json'), JSON.stringify({ delivery: { mode: 'trunk', base: 'develop' } }), 'utf8');
+      assert.deepEqual(loadDeliveryConfig(path.join(dir, 'trunk.json')), { mode: 'trunk', base: 'develop' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe('process-level (spawns the real hook with LOOPWRIGHT_LOOP_CONFIG)', () => {
+    function run(cmd, extraEnv) {
+      try {
+        execFileSync(process.execPath, [GUARD_PATH], {
+          input: JSON.stringify({ tool_input: { command: cmd } }),
+          env: { ...process.env, ...extraEnv },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        return { code: 0, stderr: '' };
+      } catch (e) {
+        return { code: e.status, stderr: e.stderr ? e.stderr.toString() : '' };
+      }
+    }
+
+    test('shipped loop-config.json (pr) => `git push origin main` exits 2; feature push exits 0', () => {
+      const r = run('git push origin main', { LOOPWRIGHT_LOOP_CONFIG: '' });
+      assert.equal(r.code, 2);
+      assert.match(r.stderr, /guard BLOCKED: git push to 'main'/);
+      assert.equal(run('git push origin feature/x', { LOOPWRIGHT_LOOP_CONFIG: '' }).code, 0);
+      assert.equal(run('gh pr merge 1', { LOOPWRIGHT_LOOP_CONFIG: '' }).code, 2);
+    });
+
+    test('trunk config => `git push origin main` exits 0', () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'guard-trunk-'));
+      try {
+        const cfg = path.join(dir, 'loop-config.json');
+        writeFileSync(cfg, JSON.stringify({ delivery: { mode: 'trunk', base: 'main' } }), 'utf8');
+        assert.equal(run('git push origin main', { LOOPWRIGHT_LOOP_CONFIG: cfg }).code, 0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('pr config + a real repo on main => `git merge` exits 2, on a feature branch exits 0', (t) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'guard-merge-'));
+      try {
+        const git = (...a) => execFileSync('git', a, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+        try { git('init', '-q', '-b', 'main'); } catch { t.skip('git unavailable'); return; }
+        const env = { LOOPWRIGHT_LOOP_CONFIG: '', LOOPWRIGHT_PROJECT_DIR: dir };
+        const onMain = run('git merge feature/y', env);
+        assert.equal(onMain.code, 2);
+        assert.match(onMain.stderr, /git merge into 'main'/);
+        git('checkout', '-q', '-b', 'feature/y');
+        assert.equal(run('git merge origin/main', env).code, 0);
+        assert.equal(run('git push', env).code, 0, 'bare push from a feature branch is fine');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+describe('G14 guard-rules.json — project-extensible block|warn rules', () => {
+  const RULES_PATH = path.join(HERE, 'guard-rules.json');
+  const rules = loadGuardRules(RULES_PATH);
+
+  test('shipped rules file parses and every rule has id/action/regex', () => {
+    assert.ok(rules.length >= 10);
+    for (const r of rules) {
+      assert.ok(r.id && (r.action === 'block' || r.action === 'warn') && r.regex instanceof RegExp);
+    }
+  });
+
+  for (const cmd of RULES_BLOCK_VECTORS) {
+    test(`blocks: ${cmd}`, () => {
+      const r = evaluateRules(cmd, rules);
+      assert.ok(r.block, `expected block for: ${cmd}`);
+      assert.match(r.block, /^rule '/);
+    });
+  }
+  for (const cmd of RULES_WARN_VECTORS) {
+    test(`warns (not blocks): ${cmd}`, () => {
+      const r = evaluateRules(cmd, rules);
+      assert.equal(r.block, null);
+      assert.ok(r.warns.length >= 1, `expected warn for: ${cmd}`);
+    });
+  }
+  for (const cmd of RULES_ALLOW_VECTORS) {
+    test(`allows: ${cmd}`, () => {
+      const r = evaluateRules(cmd, rules);
+      assert.equal(r.block, null);
+      assert.deepEqual(r.warns, []);
+    });
+  }
+
+  test('built-in destructive + delivery corpora are untouched by the rules (no new false positives on SAFE_VECTORS)', () => {
+    for (const cmd of [...SAFE_VECTORS, ...DELIVERY_ALLOW_VECTORS]) {
+      const r = evaluateRules(cmd, rules);
+      assert.equal(r.block, null, `rules must not block safe vector: ${cmd}`);
+    }
+  });
+
+  test('rules apply per stage through wrappers and after && / ; / |', () => {
+    assert.ok(evaluateRules('sudo npm publish', rules).block);
+    assert.ok(evaluateRules('cd pkg; npm publish', rules).block);
+    assert.ok(evaluateRules('cat x | npx cowsay', rules).warns.length);
+  });
+
+  test('parseGuardRules: malformed JSON / bad action / missing pattern throw; missing file => []', () => {
+    assert.throws(() => parseGuardRules('{not json'));
+    assert.throws(() => parseGuardRules(JSON.stringify({ rules: [{ id: 'x', pattern: 'a', action: 'maybe' }] })), /action/);
+    assert.throws(() => parseGuardRules(JSON.stringify({ rules: [{ id: 'x', action: 'block' }] })), /pattern/);
+    assert.throws(() => parseGuardRules(JSON.stringify({ nope: [] })), /rules/);
+    assert.deepEqual(loadGuardRules(path.join(tmpdir(), 'guard-rules-does-not-exist-' + Date.now() + '.json')), []);
+    const custom = parseGuardRules(JSON.stringify([{ id: 'deploy', action: 'block', pattern: '^make deploy-prod' + '\\b', message: 'prod deploy' }]));
+    assert.match(evaluateRules('make deploy-prod', custom).block, /deploy/);
+    assert.equal(evaluateRules('make deploy-staging', custom).block, null);
+  });
+
+  test('--selftest covers the rules vectors and passes', () => {
+    const out = execFileSync(process.execPath, [GUARD_PATH, '--selftest'], { encoding: 'utf8' });
+    assert.match(out, /\[rules\] npm publish/);
+    assert.match(out, /guard --selftest: PASS/);
+  });
+
+  describe('process-level (LOOPWRIGHT_GUARD_RULES)', () => {
+    function run(cmd, extraEnv) {
+      try {
+        const out = execFileSync(process.execPath, [GUARD_PATH], {
+          input: JSON.stringify({ tool_input: { command: cmd } }),
+          env: { ...process.env, LOOPWRIGHT_LOOP_CONFIG: '', ...extraEnv },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        return { code: 0, stdout: out.toString(), stderr: '' };
+      } catch (e) {
+        return { code: e.status, stdout: e.stdout ? e.stdout.toString() : '', stderr: e.stderr ? e.stderr.toString() : '' };
+      }
+    }
+
+    test('shipped rules: block => exit 2 with rule id; warn => exit 0 + permissionDecision ask; allow => exit 0, no JSON', () => {
+      const b = run('npm publish');
+      assert.equal(b.code, 2);
+      assert.match(b.stderr, /guard BLOCKED: rule 'publish'/);
+      const w = run('npx some-random-package');
+      assert.equal(w.code, 0);
+      const j = JSON.parse(w.stdout.trim());
+      assert.equal(j.hookSpecificOutput.permissionDecision, 'ask');
+      assert.match(j.hookSpecificOutput.permissionDecisionReason, /arbitrary-package-exec/);
+      const a = run('npx tsc --noEmit');
+      assert.equal(a.code, 0);
+      assert.equal(a.stdout.trim(), '');
+    });
+
+    test('malformed rules file => every command denied (fail-closed); missing file => built-ins only', () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'guard-rules-'));
+      try {
+        const bad = path.join(dir, 'guard-rules.json');
+        writeFileSync(bad, '{"rules": [', 'utf8');
+        const r = run('ls -la', { LOOPWRIGHT_GUARD_RULES: bad });
+        assert.equal(r.code, 2);
+        assert.match(r.stderr, /malformed guard-rules\.json/);
+        const missing = path.join(dir, 'nope.json');
+        assert.equal(run('npm publish', { LOOPWRIGHT_GUARD_RULES: missing }).code, 0);
+        assert.equal(run('rm -rf /', { LOOPWRIGHT_GUARD_RULES: missing }).code, 2, 'built-in rules still apply');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

@@ -45,6 +45,13 @@ claude          # Shift+Tab to "auto" for hands-off runs
 /start          # opens the run + first shift, runs the guard self-test, enters the loop
 ```
 
+**Existing repo?** `/loopwright:adopt` instead of `new`: no keystone interview, no language stop.
+It runs `scripts/new-harness.sh <repo> --merge` — additive: your `settings.json` hooks/allow are kept
+(ours appended, deny unioned), your commands/agents are never overwritten (ours land as
+`loopwright-<name>.md` on collision), and a ≤12-line `## Loopwright loop` section is appended to your
+root `CLAUDE.md` instead of a second constitution — then seeds `CODEMAP.md` from the code tree,
+`GOAL.md` as "backlog items X..Y merged with CI green", and `STATE.md` at `M-adopt`.
+
 Already have an `idea.md`, or just want to describe the project? `/loopwright:new` runs its own
 shorter interview and scaffolds directly. To bring an existing harness up to the current
 version, run `/loopwright:upgrade` — it refreshes mechanism files by `Harness-Version` stamp and
@@ -72,8 +79,9 @@ your-project/.claude/
 │                        loop.json is a disposable cache rehydrated from it
 ├── manifests/           per-subagent curated read-lists, prepended to every Task dispatch
 ├── commands/            /start /goal /loop /status /shift /handoff /routine /dream
+│                        (in a repo that already had one of these names, ours is loopwright-<name>)
 ├── agents/              reviewer · test-engineer · integrator · release-manager ·
-│                        performance-engineer · threat-modeler · appsec-reviewer (the security
+│                        appsec-reviewer (T3) · opt-in performance-engineer / threat-modeler (the security
 │                        finders are read-only: they find, never fix) + your component-owners
 ├── hooks/ + settings.json   Node hooks: command guard + secret scan, workflow-state injector,
 │                        subagent-context prepender, shift/run budget backstop, ledger + task
@@ -92,7 +100,7 @@ Each iteration: **orient** (read `HANDOFF.md`, journal, ledger, code map; claim 
 **check the approach** (simpler way? wrap instead of build?) → **build** (dispatch subagents,
 each routed to a declared model tier — Opus for judgment, Sonnet for building, Haiku for
 mechanical git work — with its curated manifest) → **verify** (independent read-only review +
-tests, tiered by slice size; the threat-modeler + appsec-reviewer gate at milestones) →
+tests, tiered by slice size — T2 is two sonnet dispatches; appsec-reviewer gates milestones) →
 **integrate** → **commit** (only if `git write-tree` still equals the tree that was verified) →
 **record** (ledger append, finding statuses, honest works/stubbed/next).
 
@@ -113,16 +121,35 @@ control. The scanners log a secret's location, never the secret itself.
 
 ## Verified / not verified
 
-Re-checked against this exact tree on 2026-08-24:
+Every line below is reproduced by one shipped script — `bash scripts/selftest.sh` — re-run against
+this exact tree on 2026-08-24 (Node 22). Its output, verbatim:
 
+```
+== 1. hook tests
+# tests 617
+# pass 617
+# fail 0
+== 2. skeleton CLAUDE.md line count
+CLAUDE.md: 53 lines
+== 3. no {{placeholders}} outside the skeleton
+none
+== 4. --merge keeps everything of the user's
+merge: user hook/command/agent/CLAUDE.md all preserved; harness added; idempotent
+== selftest OK
+```
+
+- Step 1 runs `node --test assets/skeleton/dot-claude/hooks/*.test.mjs` (glob-expanded; directory
+  mode is unreliable on some Node builds) and fails on any non-zero `# fail`.
+- Step 4 builds a temp repo that already has `.claude/settings.json` (a custom PreToolUse and
+  PostToolUse hook, an `allow` entry, an unknown key), a custom `commands/status.md`, a custom
+  `agents/reviewer.md`, and a root `CLAUDE.md`; runs `new-harness.sh --merge` twice; and asserts the
+  user's hooks are still first, `allow` and the unknown key survive, `deny` is unioned without
+  duplicates, the user's command/agent are byte-identical with ours beside them as
+  `loopwright-status.md` / `loopwright-reviewer.md`, no `.claude/CLAUDE.md` was written, the appended
+  section is ≤12 lines and present exactly once.
 - `claude plugin validate .` passes (manifest at `.claude-plugin/`).
-- The skeleton's hook test suites pass: `node --test assets/skeleton/dot-claude/hooks/*.test.mjs`
-  → 386 tests, 0 failures (Node 22).
-- `scripts/new-harness.sh` tested against a temp project: fresh copy; default refuses a
-  non-empty `.claude/`; `--backup` moves it aside; `--force` backs up, copies fresh (stale files
-  from the old version verified gone), and restores `ledger/` + the unstamped top-level `.md`
-  journal/state files (verified preserved; derived, not a hard-coded list). Exact semantics in
-  the script header.
+- `--backup` / `--force` semantics (move aside; copy fresh; `--force` restores `ledger/` + the
+  unstamped journal `.md`) are as the script header states; they are not exercised by `selftest.sh`.
 
 Not verified: a marketplace install was not exercised end-to-end for this release; runtime
 model-tier routing is declared per agent but not independently observed; the harness travels to
@@ -149,12 +176,16 @@ ordering, the ledger + gates, the shift/handoff model, and the hooks.
 loopwright/
 ├── .claude-plugin/        plugin manifest + marketplace entry
 ├── SKILL.md               the skill entry (the scaffolding process)
-├── commands/              /loopwright:brainstorm · enterprise · new · upgrade
+├── commands/              /loopwright:brainstorm · enterprise · new · adopt · upgrade
 ├── references/            the method, workflow, agent roster, conventions, worked example
 ├── assets/
 │   ├── idea.template.md   the design template for the planning session
-│   └── skeleton/dot-claude/   the deployable harness (copied + tailored per project)
-├── scripts/new-harness.sh copies the skeleton into a target project
+│   ├── skeleton/dot-claude/   the deployable harness (copied + tailored per project)
+│   └── skeleton/ci/       the headless PR gate workflow
+├── scripts/
+│   ├── new-harness.sh     copies (or --merge: merges) the skeleton into a target project
+│   ├── merge-settings.mjs the settings.json deep-merge --merge uses
+│   └── selftest.sh        reproduces the "Verified" section above
 └── CHANGELOG.md
 ```
 

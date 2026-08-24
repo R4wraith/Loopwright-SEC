@@ -108,6 +108,7 @@ function runHook(dir, { stateMd, findingsMd, loopJson, config, stdin = '{}', ext
   const loopJsonPath = path.join(dir, 'loop.json');
   const configPath = path.join(dir, 'loop-config.json');
   const ledgerFile = path.join(dir, 'ledger', 'events.jsonl');
+  const anchorPath = path.join(dir, '.runtime', 'anchor.md');
   if (stateMd !== undefined) writeFileSync(stateMdPath, stateMd, 'utf8');
   if (findingsMd !== undefined) writeFileSync(findingsMdPath, findingsMd, 'utf8');
   if (loopJson !== undefined) writeFileSync(loopJsonPath, JSON.stringify(loopJson), 'utf8');
@@ -125,34 +126,38 @@ function runHook(dir, { stateMd, findingsMd, loopJson, config, stdin = '{}', ext
       LOOPWRIGHT_LOOP_JSON: loopJsonPath,
       LOOPWRIGHT_LOOP_CONFIG: configPath,
       LOOPWRIGHT_LEDGER: ledgerFile,
+      LOOPWRIGHT_RUNTIME_DIR: path.join(dir, '.runtime'),
       ...extraEnv,
     },
   });
   let finalStateMd = null;
   try { finalStateMd = readFileSync(stateMdPath, 'utf8'); } catch { /* not written */ }
-  return { ...res, finalStateMd, ledgerFile };
+  let anchor = null;
+  try { anchor = readFileSync(anchorPath, 'utf8'); } catch { /* not written */ }
+  return { ...res, finalStateMd, anchor, ledgerFile };
 }
 
-test('hook writes a Compaction anchor into STATE.md with scope/findings/commit/shift/budget and exits 0', () => {
+test('hook writes the Compaction anchor into .runtime/anchor.md (G5: never into the tracked STATE.md) and exits 0', () => {
   const dir = tmpDir();
   try {
     const now = nowSec();
     const stateMd = '# STATE\n\n**Now:** M2 — build the thing\n**Next:** M3 — ship it\n';
-    const findingsMd = '| ID | sev | type | status | mitigation | verified | source |\n| F1 | high | injection | open | x | - | reviewer |\n';
-    const { status, finalStateMd } = runHook(dir, {
+    const findingsMd = '| ID | sev | type | status | mitigation | verified | source |\n| F1 | high | injection | open | x | - | reviewer |\n| F-20260824-a3f9 | blocker | authz | open | x | - | reviewer |\n';
+    const { status, finalStateMd, anchor } = runHook(dir, {
       stateMd,
       findingsMd,
       loopJson: stateFixture(now),
       config: { shift: { max_iterations: 40, max_wall_clock_sec: 21600 } },
     });
     assert.equal(status, 0);
-    assert.match(finalStateMd, /## Compaction anchor/);
-    assert.match(finalStateMd, /M2 — build the thing/);
-    assert.match(finalStateMd, /F1/);
-    assert.match(finalStateMd, /cafef00d/);
-    assert.match(finalStateMd, /s-002 \(testop\)/, 'shift line captured');
-    assert.match(finalStateMd, /iteration 5\/40/, 'iteration ceiling captured');
-    assert.match(finalStateMd, /1200s\/21600s active/, 'active-second ceiling captured');
+    assert.equal(finalStateMd, stateMd, 'STATE.md is read, never written — no per-machine churn in a tracked file');
+    assert.match(anchor, /## Compaction anchor/);
+    assert.match(anchor, /M2 — build the thing/);
+    assert.match(anchor, /F1, F-20260824-a3f9/, 'legacy and collision-free finding ids both extracted');
+    assert.match(anchor, /cafef00d/);
+    assert.match(anchor, /s-002 \(testop\)/, 'shift line captured');
+    assert.match(anchor, /iteration 5\/40/, 'iteration ceiling captured');
+    assert.match(anchor, /1200s\/21600s active/, 'active-second ceiling captured');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -181,14 +186,14 @@ test('hook appends exactly one compaction_anchor_written ledger event (audit)', 
 test('v2-flat loop.json (no schema) is migrated in-memory — last_commit_sha survives into the anchor', () => {
   const dir = tmpDir();
   try {
-    const { status, finalStateMd } = runHook(dir, {
+    const { status, anchor } = runHook(dir, {
       stateMd: '# STATE\n\n**Now:** a\n**Next:** b\n',
       loopJson: { last_commit_sha: 'beadfeed' }, // v2 flat shape, no schema field
     });
     assert.equal(status, 0);
-    assert.match(finalStateMd, /## Compaction anchor/);
-    assert.match(finalStateMd, /beadfeed/);
-    assert.match(finalStateMd, /s-001/, 'v2 run migrates to shift s-001');
+    assert.match(anchor, /## Compaction anchor/);
+    assert.match(anchor, /beadfeed/);
+    assert.match(anchor, /s-001/, 'v2 run migrates to shift s-001');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -197,9 +202,10 @@ test('v2-flat loop.json (no schema) is migrated in-memory — last_commit_sha su
 test('hook never blocks compaction, even on missing STATE.md (exit 0, no write)', () => {
   const dir = tmpDir();
   try {
-    const { status, finalStateMd } = runHook(dir, { stdin: '{}' });
+    const { status, finalStateMd, anchor } = runHook(dir, { stdin: '{}' });
     assert.equal(status, 0);
-    assert.equal(finalStateMd, null, 'no STATE.md created — nothing to snapshot into');
+    assert.equal(finalStateMd, null, 'no STATE.md created');
+    assert.equal(anchor, null, 'nothing to snapshot — no anchor written');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -214,14 +220,14 @@ test('hook re-run replaces the anchor in place (no duplicate section across comp
     // Second compaction: STATE.md already carries an anchor; loop.json/config persist.
     const second = runHook(dir, { loopJson: stateFixture(now, { iteration: 9 }) });
     assert.equal(second.status, 0);
-    assert.equal((second.finalStateMd.match(/## Compaction anchor/g) || []).length, 1);
-    assert.match(second.finalStateMd, /iteration 9\/40/, 'anchor refreshed to the newer position');
+    assert.equal((second.anchor.match(/## Compaction anchor/g) || []).length, 1);
+    assert.match(second.anchor, /iteration 9\/12/, 'anchor refreshed to the newer position (shipped default ceiling = 12)');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('STATE.md write is atomic (no leftover .tmp file after a successful run)', () => {
+test('anchor write is atomic (no leftover .tmp file after a successful run)', () => {
   const dir = tmpDir();
   try {
     const stateMdPath = path.join(dir, 'STATE.md');
@@ -229,26 +235,26 @@ test('STATE.md write is atomic (no leftover .tmp file after a successful run)', 
     const res = spawnSync(process.execPath, [HOOK], {
       input: '{}',
       encoding: 'utf8',
-      env: { ...process.env, LOOPWRIGHT_HOOKS: '', LOOPWRIGHT_STATE_MD: stateMdPath, LOOPWRIGHT_LEDGER: path.join(dir, 'ledger', 'events.jsonl') },
+      env: { ...process.env, LOOPWRIGHT_HOOKS: '', LOOPWRIGHT_STATE_MD: stateMdPath, LOOPWRIGHT_LEDGER: path.join(dir, 'ledger', 'events.jsonl'), LOOPWRIGHT_RUNTIME_DIR: path.join(dir, '.runtime') },
     });
     assert.equal(res.status, 0);
-    assert.ok(!readdirSync(dir).some((f) => f.startsWith('STATE.md.tmp-')), 'no leftover .tmp-* file');
+    assert.ok(!readdirSync(path.join(dir, '.runtime')).some((f) => f.includes('.tmp-')), 'no leftover .tmp-* file');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('LOOPWRIGHT_HOOKS=0 disables the hook: exit 0, STATE.md untouched', () => {
+test('LOOPWRIGHT_HOOKS=0 disables the hook: exit 0, no anchor written', () => {
   const dir = tmpDir();
   try {
     const now = nowSec();
-    const { status, finalStateMd } = runHook(dir, {
+    const { status, anchor } = runHook(dir, {
       stateMd: '# STATE\n\n**Now:** x\n',
       loopJson: stateFixture(now),
       extraEnv: { LOOPWRIGHT_HOOKS: '0' },
     });
     assert.equal(status, 0);
-    assert.doesNotMatch(finalStateMd, /## Compaction anchor/, 'disabled: no anchor written');
+    assert.equal(anchor, null, 'disabled: no anchor written');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

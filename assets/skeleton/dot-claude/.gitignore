@@ -1,0 +1,4 @@
+# Loopwright: per-machine state. Nothing here is shared truth — the ledger + journal are.
+loop.json
+.runtime/
+*.tmp-*-*

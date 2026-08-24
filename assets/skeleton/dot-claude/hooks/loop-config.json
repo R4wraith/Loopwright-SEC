@@ -1,17 +1,27 @@
 {
-  "_comment": "v3 bounded-autonomy budget config (§5.1) — CONSERVATIVE placeholders; ground them from measured shifts. loop-state.mjs/budget-stop.mjs read this file FRESH at every Stop (config-wins rule: edit it mid-run and it applies at the next Stop; a per-shift --extend-budget/--budget-iters override beats it). Missing/unreadable/unparseable falls back to the same values baked into loop-state.mjs DEFAULT_CONFIG. The v2 flat shape (top-level max_iterations etc.) is still accepted and maps onto shift.*.",
+  "_comment": "v3 bounded-autonomy budget config (§5.1) — CONSERVATIVE placeholders; ground them from measured shifts. loop-state.mjs/budget-stop.mjs/subagent-context.mjs read this file FRESH at every Stop / dispatch (config-wins rule: edit it mid-run and it applies at the next Stop; a per-shift --extend-budget/--budget-iters override beats it). Missing/unreadable/unparseable falls back to the same values baked into loop-state.mjs DEFAULT_CONFIG. The v2 flat shape (top-level max_iterations etc.) is still accepted and maps onto shift.*.",
   "shift": {
-    "max_iterations": 40,
+    "max_iterations": 12,
     "max_wall_clock_sec": 21600,
     "idle_gap_cap_sec": 600
   },
-  "_shift_comment": "Per-shift ceilings, v2 semantics carried: max_wall_clock_sec is compared against ACCUMULATED ACTIVE seconds, not calendar time — each Stop adds min(now - last heartbeat, idle_gap_cap_sec), so a long idle pause (milestone review, overnight) costs at most the cap. A prior real run hit 209% of its 6h ceiling with zero effect because ~13h of that was idle; the cap is why that can't happen again. max_iterations is the hard runaway floor regardless of time accounting.",
+  "_shift_comment": "Per-shift ceilings. max_iterations 12 (G7): a shift is one bounded envelope — a bigger job is several shifts with handoffs, or `--start-shift --budget-iters N` for one shift. max_wall_clock_sec is compared against ACCUMULATED ACTIVE seconds, not calendar time — each Stop adds min(now - last heartbeat, idle_gap_cap_sec), so a long idle pause (milestone review, overnight) costs at most the cap. max_iterations is the hard runaway floor regardless of time accounting.",
   "run": {
     "max_shifts": 0,
-    "max_iterations": 0,
+    "max_iterations": 60,
     "max_active_seconds": 0
   },
   "_run_comment": "Cumulative ceilings across the whole run (all shifts). 0 = unlimited. When one is exhausted: budget-stop posts the run-scope wind-down and --start-shift refuses until a human runs --extend-budget run.<key>=<value> (logged with operator) or --complete-run. GOAL.md success criteria remain the real terminus.",
+  "budget": {
+    "max_dispatches_per_shift": 24,
+    "max_parallel_subagents": 3,
+    "cost_per_dispatch_usd": { "haiku": 0.05, "sonnet": 0.3, "opus": 1.5 }
+  },
+  "_budget_comment": "G7 dispatch ceiling + cost visibility. subagent-context.mjs (PreToolUse Task) counts this shift's `dispatch` ledger events and EXITS 2 (dispatch refused, wind-down message) once max_dispatches_per_shift is reached — raise it for one shift with --extend-budget budget.max_dispatches_per_shift=N. max_parallel_subagents is the batching width /loop honors (a hook cannot observe concurrency, so this one is prose-enforced). cost_per_dispatch_usd is a ROUGH per-model-tier table (tier read from agents/<name>.md `model:`) used only for the estimate printed by --start-shift and --status — replace with numbers from your own bills.",
+  "verify": {
+    "extra_agents": []
+  },
+  "_verify_comment": "G7 opt-in verify agents. The default T3 spine is reviewer ∥ test-engineer + appsec-reviewer. `performance-engineer` and `threat-modeler` ship in agents/ but subagent-context.mjs refuses to dispatch them (exit 2) unless named here, e.g. [\"performance-engineer\", \"threat-modeler\"].",
   "milestone": {
     "gate_block_max": 3,
     "approval_ttl_hours": 72,
@@ -26,5 +36,17 @@
   "ledger": {
     "rotate_lines": 5000
   },
-  "_ledger_comment": "At shift end, when ledger/events.jsonl exceeds this many lines it is moved to ledger/archive/ and reseeded with one ledger_rotated genesis event whose carried snapshot keeps replay and --shifts history archive-free."
+  "_ledger_comment": "At shift end, when ledger/events.jsonl exceeds this many lines it is moved to ledger/archive/ and reseeded with one ledger_rotated genesis event whose carried snapshot keeps replay and --shifts history archive-free.",
+  "commands": {
+    "test": "",
+    "test_changed": "",
+    "lint": "",
+    "typecheck": ""
+  },
+  "_commands_comment": "G8 per-repo commands honored by scripts/run-tests.sh and scripts/check.sh. Empty = auto-detect (cargo/go/npm|pnpm|yarn/pytest, turbo/nx for test_changed). `scripts/detect-commands.sh --write` fills them at install (new-harness.sh runs it). test_changed may use {base} = the merge-base commit (e.g. `pnpm turbo run test --filter=...[{base}]`, `npx nx affected -t test --base={base}`); the same base is exported as $LOOPWRIGHT_BASE. Flaky quarantine: hooks/flaky-tests.txt. Network audits (npm/cargo audit) run only under `check.sh --deep`, never in the gate.",
+  "delivery": {
+    "mode": "pr",
+    "base": "main"
+  },
+  "_delivery_comment": "mode=pr (default): the draft PR is the unit of done — release-manager pushes the feature branch and opens/updates a draft PR (gh pr create --draft), never merges; guard.mjs blocks `git push <remote> <base>`, `git merge` while on <base>, and `gh pr merge`; budget-stop.mjs treats a GitHub PR approval (gh pr view --json reviewDecision == APPROVED) as the milestone-gate approval, so a local --approve token is only needed without gh. mode=trunk: the old merge-to-<base>-when-green flow; guard's delivery rules are off. `base` is the protected branch name."
 }

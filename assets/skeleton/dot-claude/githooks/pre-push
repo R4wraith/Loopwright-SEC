@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
+# pre-push backstop. delivery.mode=pr (default): `check.sh --fast` only — lint/typecheck of
+# the changed slice + the added-lines secret sweep; CI (ci/loopwright-gate.yml) runs the
+# suite on the PR, so a flaky local run never blocks a push. delivery.mode=trunk: the full
+# suite + full check (no network either way — audits are `check.sh --deep`, on demand).
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
 echo "[pre-push] note: this is a best-effort backstop — 'git push --no-verify' skips it entirely."
-echo "[pre-push] tests + check"
-bash .claude/scripts/run-tests.sh || { echo "tests failed — push blocked"; exit 1; }
-bash .claude/scripts/check.sh      || { echo "check failed — push blocked"; exit 1; }
+mode="pr"
+if command -v node >/dev/null 2>&1 && [ -f .claude/hooks/loop-config.json ]; then
+  mode="$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(".claude/hooks/loop-config.json","utf8")).delivery||{};process.stdout.write(d.mode==="trunk"?"trunk":"pr")}catch{process.stdout.write("pr")}' 2>/dev/null || echo pr)"
+fi
+if [ "$mode" = "pr" ]; then
+  echo "[pre-push] delivery.mode=pr: check --fast (CI runs the suite on the PR)"
+  bash .claude/scripts/check.sh --fast || { echo "check failed — push blocked"; exit 1; }
+else
+  echo "[pre-push] delivery.mode=trunk: tests + check"
+  bash .claude/scripts/run-tests.sh || { echo "tests failed — push blocked"; exit 1; }
+  bash .claude/scripts/check.sh      || { echo "check failed — push blocked"; exit 1; }
+fi
 echo "[pre-push] OK"

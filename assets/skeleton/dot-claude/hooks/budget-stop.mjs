@@ -42,8 +42,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
+  gitBranchSoft,
   loadConfig,
   effectiveBudget,
   readState,
@@ -58,6 +60,7 @@ import {
   nowSec,
 } from './loop-state.mjs';
 import { appendEvent } from './ledger.mjs';
+import { checkJournal, projectDir } from './journal-integrity.mjs';
 
 // ---------------------------------------------------------------------------
 // Paths (env-overridable for tests; default to the skeleton layout)
@@ -105,7 +108,7 @@ function allow() {
 }
 
 function envelope(state, sid) {
-  return { run: state.run_id, shift: state.shift_id, session: sid, actor: 'hook:budget-stop' };
+  return { run: state.run_id, shift: state.shift_id, session: sid, actor: 'hook:budget-stop', branch: state.branch ?? null };
 }
 
 /** §4.2: budget-stop stamps the lease on every Stop it processes as primary. When
@@ -168,18 +171,78 @@ function evaluateBudget(state, eff) {
 function budgetBlockReason(verdict) {
   if (verdict.scope === 'run') {
     return (
-      `budget exhausted: ${verdict.used} (run ceiling) — run the end-of-shift routine: author HANDOFF.md, ` +
+      `budget exhausted: ${verdict.used} (run ceiling) — run the end-of-shift routine: author your handoff (path: \`--status\`; template in HANDOFF.md), ` +
       'then `node .claude/hooks/loop-state.mjs --record-handoff --kind authored` + `--end-shift --reason run_budget`, and STOP. ' +
       'A human must extend the run budget (`node .claude/hooks/loop-state.mjs --extend-budget run.<key>=<value>`) ' +
       'or record completion (`--complete-run`) before any new shift starts.'
     );
   }
   return (
-    `budget exhausted: ${verdict.used} — run the end-of-shift routine: author HANDOFF.md (template inside it), ` +
+    `budget exhausted: ${verdict.used} — run the end-of-shift routine: author your handoff (path: \`--status\`; template in HANDOFF.md), ` +
     `then \`node .claude/hooks/loop-state.mjs --record-handoff --kind authored\` + \`--end-shift --reason ${verdict.endReason}\`, and STOP. ` +
     'Re-arm = a new shift.'
   );
 }
+
+// ---------------------------------------------------------------------------
+// G3: in delivery.mode=pr a GitHub PR approval IS the milestone-gate approval — the
+// human steers from the PR review, not from a local --approve token. Read via
+// `gh pr view --json …` (no gh / no PR / not approved ⇒ the local token path stands).
+// One approval clears one gate: the approved head sha is remembered in loop.json so a
+// stale APPROVED decision cannot pre-clear the next milestone's gate.
+// LOOPWRIGHT_GH_BIN: `off` disables the lookup; a JSON array (["node","fake.mjs"]) or a
+// bare command replaces `gh` (tests — never network).
+// ---------------------------------------------------------------------------
+
+export function ghCommand(env = process.env) {
+  const raw = env.LOOPWRIGHT_GH_BIN;
+  if (raw === 'off') return null;
+  if (!raw) return ['gh'];
+  if (raw.trim().startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length && arr.every((x) => typeof x === 'string')) return arr;
+    } catch {
+      /* fall through */
+    }
+  }
+  return [raw];
+}
+
+/** {approved, login, head, number, url} or {approved:false, error} — never throws. */
+export function prApproval({ cwd, env = process.env } = {}) {
+  const cmd = ghCommand(env);
+  if (!cmd) return { approved: false, error: 'gh lookup disabled (LOOPWRIGHT_GH_BIN=off)' };
+  const r = spawnSync(cmd[0], [...cmd.slice(1), 'pr', 'view', '--json', 'number,url,reviewDecision,headRefOid,reviews'], {
+    cwd,
+    encoding: 'utf8',
+    env,
+    timeout: 15000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.error) return { approved: false, error: `${cmd[0]} not runnable (${r.error.code || r.error.message}) — approve locally with --approve` };
+  if (r.status !== 0) return { approved: false, error: `gh pr view failed: ${(r.stderr || '').trim().split('\n')[0] || `exit ${r.status}`}` };
+  let j;
+  try {
+    j = JSON.parse(r.stdout);
+  } catch {
+    return { approved: false, error: 'gh pr view returned non-JSON' };
+  }
+  const approved = j.reviewDecision === 'APPROVED';
+  const last = Array.isArray(j.reviews) ? [...j.reviews].reverse().find((v) => v && v.state === 'APPROVED') : null;
+  return {
+    approved,
+    login: (last && last.author && last.author.login) || null,
+    head: j.headRefOid || null,
+    number: j.number ?? null,
+    url: j.url || null,
+    decision: j.reviewDecision || null,
+  };
+}
+
+const PR_GATE_CLAUSE =
+  ' delivery.mode=pr: a GitHub approval on the open PR (`gh pr review --approve`, or the Approve button) also clears this gate at the next Stop — ' +
+  'make sure `bash .claude/scripts/pr-evidence.sh` has put the milestone review into the PR body first.';
 
 // Includes the §4.4 headless clause so an unattended gated shift knows the clean exit.
 const GATE_REVIEW_REASON =
@@ -187,13 +250,13 @@ const GATE_REVIEW_REASON =
   'and WAIT for human go-ahead. Do not start the next milestone. ' +
   'Approve with: node .claude/hooks/loop-state.mjs --approve [--operator <name>]. ' +
   'If no human is available (headless shift): post the milestone review into STATE.md `## Milestone digests`, ' +
-  'author HANDOFF.md with End reason `milestone_gate`, run `node .claude/hooks/loop-state.mjs --record-handoff --kind authored` ' +
+  'author your handoff (path: `--status`) with End reason `milestone_gate`, run `node .claude/hooks/loop-state.mjs --record-handoff --kind authored` ' +
   '+ `--end-shift --reason milestone_gate`, and STOP.';
 
 function gateWinddownReason(gateBlocks) {
   return (
     `milestone gate still pending after ${gateBlocks} gate block(s) with no approval — wind down NOW: ` +
-    'post the milestone review into STATE.md `## Milestone digests`, author HANDOFF.md with End reason `milestone_gate`, ' +
+    'post the milestone review into STATE.md `## Milestone digests`, author your handoff (path: `--status`) with End reason `milestone_gate`, ' +
     'run `node .claude/hooks/loop-state.mjs --record-handoff --kind authored` + `--end-shift --reason milestone_gate`, and STOP. ' +
     'The next Stop will be allowed either way.'
   );
@@ -276,7 +339,9 @@ function main() {
     const ljPath = loopJsonPath();
     const ledger = ledgerPath();
     const config = loadConfig(configPath()); // read FRESH every Stop (§5.2 — config edits apply at the next Stop)
-    let state = readState(ljPath, ledger, config, now); // missing/corrupt → rehydrateFromLedger → fresh
+    // G13: the branch resolver is only invoked on the rehydrate path (loop.json missing),
+    // so a merged-in open shift from ANOTHER branch is never adopted — no extra git spawn otherwise.
+    let state = readState(ljPath, ledger, config, now, { branch: () => gitBranchSoft(projectDir()) }); // missing/corrupt → rehydrateFromLedger → fresh
     const eff = effectiveBudget(config, state); // config overlaid by loop.json budget_override
 
     // 1. Lease check: held by someone else AND fresh ⇒ secondary (never returns).
@@ -294,7 +359,9 @@ function main() {
     // 3. Shift already ended (shift_ended appended, nothing reopened) → allow.
     // This is the mechanical exit after --end-shift; nothing is written so the
     // closed shift's totals stay exactly as the shift_ended event recorded them.
-    if (state.shift_ended === true) {
+    // G4: likewise no shift ever opened → inert (nothing to meter, nothing written —
+    // a Stop before /start must not materialize a loop.json that makes --init refuse).
+    if (state.shift_ended === true || !state.shift_id) {
       allow();
       return;
     }
@@ -333,16 +400,30 @@ function main() {
 
     if (milestoneAdvanced || gatePending) {
       const tok = readApprovalToken(state.approval_token);
-      if (gatePending && tok && !isTokenExpired(tok, now)) {
+      const tokenOk = !!(tok && !isTokenExpired(tok, now));
+      // G3: PR approval — consulted only while the gate is already pending and no local
+      // token applies (same one-review-cycle invariant as the token; one git-hosted
+      // spawn per gated Stop, never on an ordinary Stop).
+      let pr = null;
+      if (gatePending && !tokenOk && config.delivery.mode === 'pr') {
+        const look = prApproval({ cwd: projectDir() });
+        if (look.approved && look.head && look.head !== state.pr_approval_head) pr = look;
+        else if (look.approved) process.stderr.write(`budget-stop: PR approval at ${look.head} was already used for a previous gate — a fresh approval is needed\n`);
+        else process.stderr.write(`budget-stop: no PR approval yet (${look.error || look.decision || 'not approved'})\n`);
+      }
+      if (gatePending && (tokenOk || pr)) {
         // Consume — only while the gate is ALREADY pending (v2 pinned invariant:
         // a token set early never pre-clears a future milestone's gate; that box
         // always gets at least one real block-and-review cycle).
-        process.stderr.write(`budget-stop: milestone gate cleared — approved by ${tok.operator}: ${tok.value}\n`);
+        const operator = tokenOk ? tok.operator : `github:${pr.login || 'reviewer'}`;
+        process.stderr.write(`budget-stop: milestone gate cleared — approved by ${operator}: ${tokenOk ? tok.value : `PR #${pr.number} @ ${pr.head}`}\n`);
         appendEvent(ledger, envelope(state, sid), 'approval_consumed', {
-          operator: tok.operator,
+          operator,
           milestone_count: tickedCount,
+          ...(pr ? { source: 'pr_review', pr: pr.number, pr_url: pr.url, head: pr.head } : {}),
         });
         state = clearApprovalAndGate(updateHeartbeat(state, now), tickedCount);
+        if (pr) state = { ...state, pr_approval_head: pr.head };
         // fall through to step 6 — the budget already passed in step 4.
       } else {
         // Expired tokens are never consumed (§4.4/O1): audit the expiry, clear the
@@ -382,7 +463,7 @@ function main() {
           now,
         );
         writeState(ljPath, state);
-        block(GATE_REVIEW_REASON);
+        block(GATE_REVIEW_REASON + (config.delivery.mode === 'pr' ? PR_GATE_CLAUSE : ''));
         return;
       }
     }
@@ -393,7 +474,17 @@ function main() {
     const n = (state.iteration || 0) + 1;
     state = renewLease(incrementIteration(state, now), sid, now);
     appendEvent(ledger, envelope(state, sid), 'iteration', { n, active_seconds: state.active_seconds || 0 });
+    // 7. Journal integrity (G10: one git check per turn, here, instead of a
+    // PostToolUse(Bash) spawn). Live shift only — we are past step 3. Its state
+    // delta rides the same atomic write; its advisory blocks once per turn
+    // (stop_hook_active is the one-shot), never wedging the loop.
+    const jr = checkJournal({ state, ledger, sid, cwd: projectDir() });
+    state = jr.state;
     writeState(ljPath, state);
+    if (jr.advisory && !stopHookActive) {
+      block(jr.advisory);
+      return;
+    }
     allow();
   } catch (e) {
     process.stderr.write(`budget-stop: internal error, allowing stop (fail-open, O4): ${e.stack || e.message}\n`);

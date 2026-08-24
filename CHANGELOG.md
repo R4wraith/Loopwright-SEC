@@ -17,6 +17,29 @@ table below maps the two.
 | 2.0 | 2.0.0 | Journal ledger (GOAL/STATE/PROGRESS/DECISIONS/FINDINGS/LEARNINGS/CODEMAP/PERF) + the three constitution pillars (assumption policy, security-by-design, proactive posture) + the `Harness-Version` stamp itself. |
 | 3.0 | 3.0.0 | Event-sourced run ledger (`ledger/events.jsonl`) + operator **shifts** with `HANDOFF.md` continuity + the `WORKFLOW.md` run→shift→iteration→slice mechanism with the every-turn `workflow-state` injector + the `TASKS.md` work-axis + curated `manifests/` subagent context + the verified-tree commit gate + the shift/run budget model. Adds hooks `ledger.mjs` / `tasks.mjs` / `workflow-state.mjs` / `subagent-context.mjs`; adds the `/shift`, `/handoff`, `/routine` commands. |
 
+## [Unreleased]
+
+### Added
+- **Path B — existing repos.** `/loopwright:adopt` (`commands/adopt.md`): no keystone/D2 interview,
+  `CODEMAP.md` derived from the code tree, `GOAL.md` = "backlog items X..Y merged with CI green",
+  `STATE.md` opens at `M-adopt`, `{{GIT_CONVENTIONS}}` filled from `CONTRIBUTING.md` / root
+  `CLAUDE.md` / PR template. `SKILL.md`'s description now triggers on "add a harness/loop to my repo".
+- `scripts/new-harness.sh --merge` (+ `scripts/merge-settings.mjs`): additive install — settings.json
+  deep-merged (hooks appended, deny unioned, allow kept), existing commands/agents never overwritten
+  (`loopwright-<name>.md` on collision), a ≤12-line `## Loopwright loop` section appended to an existing
+  root `CLAUDE.md` instead of a second constitution. Documented as the mode for any existing repo.
+- `scripts/selftest.sh` reproduces every README "Verified" claim (real test count, CLAUDE.md ≤60
+  lines, no placeholder leak, the `--merge` preservation proof).
+
+### Changed
+- Skeleton `CLAUDE.md`: `{{GIT_CONVENTIONS}}` replaces the hard-coded commit/tag/merge style; the D2
+  "confirm language" stop applies to greenfield only (`/start`, `STATE.md`, `DECISIONS.md`); principle
+  rationale moved to `references/blueprint.md`.
+
+### Fixed
+- README test count (claimed 386; 617 run), `guard.mjs` header cited a design doc not in the repo,
+  `commands/new.md` cited a "design spec §7" that does not ship.
+
 ## [3.2.0] — 2026-08-24
 
 Packaging and scaffolder fixes; **Harness-Version stays `3.0`** (no generated file changes).

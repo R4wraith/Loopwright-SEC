@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,14 +100,16 @@ test('extractSection pulls a section body up to the next heading', () => {
 // End-to-end via the hook process
 // ---------------------------------------------------------------------------
 
-function runHook(dir, HOOK_PATH, { stateMd, findingsMd, handoffMd, loopJson, config, stdin, extraEnv = {} } = {}) {
+function runHook(dir, HOOK_PATH, { stateMd, anchorMd, findingsMd, handoffMd, loopJson, config, stdin, extraEnv = {} } = {}) {
   const stateMdPath = path.join(dir, 'STATE.md');
+  const anchorPath = path.join(dir, '.runtime', 'anchor.md');
   const findingsMdPath = path.join(dir, 'FINDINGS.md');
   const handoffMdPath = path.join(dir, 'HANDOFF.md');
   const loopJsonPath = path.join(dir, 'loop.json');
   const configPath = path.join(dir, 'loop-config.json');
   const ledgerFile = path.join(dir, 'ledger', 'events.jsonl');
   if (stateMd !== undefined) writeFileSync(stateMdPath, stateMd, 'utf8');
+  if (anchorMd !== undefined) { mkdirSync(path.dirname(anchorPath), { recursive: true }); writeFileSync(anchorPath, anchorMd, 'utf8'); }
   if (findingsMd !== undefined) writeFileSync(findingsMdPath, findingsMd, 'utf8');
   if (handoffMd !== undefined) writeFileSync(handoffMdPath, handoffMd, 'utf8');
   if (loopJson !== undefined) writeFileSync(loopJsonPath, JSON.stringify(loopJson), 'utf8');
@@ -126,22 +128,25 @@ function runHook(dir, HOOK_PATH, { stateMd, findingsMd, handoffMd, loopJson, con
       LOOPWRIGHT_LOOP_JSON: loopJsonPath,
       LOOPWRIGHT_LOOP_CONFIG: configPath,
       LOOPWRIGHT_LEDGER: ledgerFile,
+      LOOPWRIGHT_RUNTIME_DIR: path.join(dir, '.runtime'),
       ...extraEnv,
     },
   });
   let finalStateMd = null;
   try { finalStateMd = readFileSync(stateMdPath, 'utf8'); } catch { /* not written */ }
-  return { ...res, finalStateMd };
+  let anchor = null;
+  try { anchor = readFileSync(anchorPath, 'utf8'); } catch { /* not written */ }
+  return { ...res, finalStateMd, anchor };
 }
 
 test('source=compact: emits SessionStart additionalContext with handoff + anchor + findings + budget', () => {
   const dir = tmpDir();
   try {
     const now = nowSec();
-    const stateMd = '# STATE\n\n## Compaction anchor\n**Now:** M2 — build the thing\n**Next:** M3\n';
+    const anchorMd = '## Compaction anchor\n**Now:** M2 — build the thing\n**Next:** M3\n';
     const findingsMd = '| ID | sev | type | status | mitigation | verified | source |\n| F1 | high | injection | open | x | - | reviewer |\n';
     const { status, stdout } = runHook(dir, HOOK, {
-      stateMd,
+      anchorMd,
       findingsMd,
       handoffMd: HANDOFF_MD,
       loopJson: stateFixture(now),
@@ -155,7 +160,7 @@ test('source=compact: emits SessionStart additionalContext with handoff + anchor
     assert.match(ctx, /wire the parser/, 'in-flight task surfaced');
     assert.match(ctx, /M2 — build the thing/, 'compaction anchor surfaced');
     assert.match(ctx, /F1/, 'open finding surfaced');
-    assert.match(ctx, /iteration 5\/40/, 'budget summary surfaced');
+    assert.match(ctx, /iteration 5\/12/, 'budget summary surfaced (shipped default ceiling = 12)');
     assert.match(ctx, /active 1200s\/21600s/, 'active-second budget surfaced');
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -178,7 +183,7 @@ test('source=compact with no HANDOFF.md: still emits context, degrading the hand
   try {
     const now = nowSec();
     const { status, stdout } = runHook(dir, HOOK, {
-      stateMd: '# STATE\n\n## Compaction anchor\n**Now:** x\n',
+      anchorMd: '## Compaction anchor\n**Now:** x\n',
       loopJson: stateFixture(now),
       stdin: JSON.stringify({ source: 'compact' }),
     });
@@ -243,9 +248,10 @@ test('round-trip: precompact-anchor writes the anchor, session-orient re-injects
       stdin: '{}',
     });
     assert.equal(pre.status, 0);
-    assert.match(pre.finalStateMd, /## Compaction anchor/);
+    assert.match(pre.anchor, /## Compaction anchor/);
+    assert.doesNotMatch(pre.finalStateMd, /## Compaction anchor/, 'G5: tracked STATE.md untouched');
 
-    // 2) SessionStart(compact) reads it back — reuse the same files (STATE.md now has the anchor).
+    // 2) SessionStart(compact) reads it back — reuse the same files (.runtime/anchor.md now exists).
     const orient = runHook(dir, HOOK, {
       handoffMd: HANDOFF_MD,
       loopJson: stateFixture(now, { last_commit_sha: 'abc1234' }),
