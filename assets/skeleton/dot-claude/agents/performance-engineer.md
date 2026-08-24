@@ -18,13 +18,6 @@ A slow critical path gets worked around or disabled, which defeats the point.
 
 ## Report contract (findings don't evaporate)
 
-Record every budget and measurement in `.claude/PERF.md`
-(`component | metric | budget | measured | status | F#`); if `PERF.md` doesn't exist yet, create
-it with that header row and say so in your report. A budget **breach** additionally gets
-filed as an ordinary `F#` row in `.claude/FINDINGS.md` with `type: performance` — `sev: high` if
-it blocks the milestone (e.g. the hot path itself, or a keystone-contract operation), `med`/`low`
-otherwise — cross-referencing the `PERF.md` row. Don't just report a regression in prose: a
-finding that only lives in chat evaporates. This rides the existing milestone gate
-(`.claude/scripts/check-gate.sh`) exactly like any other `blocker`/`high` finding; there is no
-separate perf gate to run or maintain. The PM commits `PERF.md` + `FINDINGS.md` with the journal
-set at the loop's Record step.
+Record every budget and measurement in `.claude/PERF.md` (`component | metric | budget | measured | status | F#`; create it with that header row if absent and say so). A budget **breach** is additionally an ordinary `F#` row in `.claude/FINDINGS.md`, `type: performance` — `sev: high` if it blocks the milestone (the hot path itself, a keystone-contract operation), `med`/`low` otherwise — cross-referencing the `PERF.md` row: a regression that only lives in chat evaporates. It rides the milestone gate (`.claude/scripts/check-gate.sh`) like any other finding; the PM commits `PERF.md` + `FINDINGS.md` at Record.
+
+**Standalone rule** (`test -f .claude/loop.json` fails — lite install or outside `/start`; ledger, `FINDINGS.md`, `loop-state.mjs`, `subagent-context.mjs` may all be absent): still create/update `PERF.md` (it is plain markdown); the breach `F#` row goes inline in your reply with the same severity vocabulary for the PR description — no `FINDINGS.md` write, no gate script.

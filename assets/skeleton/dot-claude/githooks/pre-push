@@ -3,20 +3,24 @@
 # the changed slice + the added-lines secret sweep; CI (ci/loopwright-gate.yml) runs the
 # suite on the PR, so a flaky local run never blocks a push. delivery.mode=trunk: the full
 # suite + full check (no network either way — audits are `check.sh --deep`, on demand).
+# Standalone: a missing .claude/scripts/*.sh or loop-config.json prints one SKIP line, never blocks.
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
 echo "[pre-push] note: this is a best-effort backstop — 'git push --no-verify' skips it entirely."
 mode="pr"
-if command -v node >/dev/null 2>&1 && [ -f .claude/hooks/loop-config.json ]; then
+if [ ! -f .claude/hooks/loop-config.json ]; then
+  echo "[pre-push] SKIP: .claude/hooks/loop-config.json absent — assuming delivery.mode=pr"
+elif command -v node >/dev/null 2>&1; then
   mode="$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(".claude/hooks/loop-config.json","utf8")).delivery||{};process.stdout.write(d.mode==="trunk"?"trunk":"pr")}catch{process.stdout.write("pr")}' 2>/dev/null || echo pr)"
 fi
+have(){ [ -f ".claude/scripts/$1" ] && return 0; echo "[pre-push] SKIP: .claude/scripts/$1 absent — $2"; return 1; }
 if [ "$mode" = "pr" ]; then
   echo "[pre-push] delivery.mode=pr: check --fast (CI runs the suite on the PR)"
-  bash .claude/scripts/check.sh --fast || { echo "check failed — push blocked"; exit 1; }
+  have check.sh "lint/secret sweep not run" && { bash .claude/scripts/check.sh --fast || { echo "check failed — push blocked"; exit 1; }; }
 else
   echo "[pre-push] delivery.mode=trunk: tests + check"
-  bash .claude/scripts/run-tests.sh || { echo "tests failed — push blocked"; exit 1; }
-  bash .claude/scripts/check.sh      || { echo "check failed — push blocked"; exit 1; }
+  have run-tests.sh "suite not run" && { bash .claude/scripts/run-tests.sh || { echo "tests failed — push blocked"; exit 1; }; }
+  have check.sh "lint/secret sweep not run" && { bash .claude/scripts/check.sh || { echo "check failed — push blocked"; exit 1; }; }
 fi
 echo "[pre-push] OK"

@@ -9,6 +9,9 @@
 # run-tests.sh); scripts.lint / scripts.typecheck (or tsconfig.json -> tsc --noEmit);
 # Cargo.toml -> cargo test; go.mod -> go test ./...; pytest markers -> pytest.
 # Several stacks in one repo are joined with ` && `.
+# Base branch (G19): `gh repo view --json defaultBranchRef` when gh is installed AND authenticated
+# (one network call, at install only), else `git symbolic-ref refs/remotes/origin/HEAD`, else main —
+# written to `delivery.base` (overwritten only when it is still the placeholder `main` or --force).
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
 set -uo pipefail
@@ -45,17 +48,29 @@ if [ -f pytest.ini ] || [ -f pyproject.toml ] || [ -f setup.py ] || [ -d tests ]
   command -v pytest >/dev/null 2>&1 && test_cmd="$(join "$test_cmd" "pytest")"
 fi
 
+base_branch=""; base_src=""
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  t=""; command -v timeout >/dev/null 2>&1 && t="timeout 15"
+  base_branch="$($t gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)"; base_src="gh repo view"
+fi
+if [ -z "$base_branch" ]; then
+  base_branch="$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')"; base_src="origin/HEAD"
+fi
+[ -z "$base_branch" ] && { base_branch="main"; base_src="default (no gh, no origin/HEAD — set delivery.base by hand if your base is master/develop)"; }
+case "$base_branch" in *[!A-Za-z0-9._/-]*|"") base_branch="main"; base_src="default (detected name rejected)";; esac
+
 echo "detect-commands:"
 echo "  test:         ${test_cmd:-(auto)}"
 echo "  test_changed: ${changed_cmd:-(auto — per-toolchain scoping in run-tests.sh)}"
 echo "  lint:         ${lint_cmd:-(auto)}"
 echo "  typecheck:    ${type_cmd:-(none)}"
+echo "  base branch:  $base_branch ($base_src)"
 
 [ "$write" -eq 1 ] || exit 0
 cfg=".claude/hooks/loop-config.json"
 [ -f "$cfg" ] || { echo "detect-commands: $cfg missing — nothing written" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "detect-commands: node missing — edit $cfg commands.* by hand" >&2; exit 1; }
-T="$test_cmd" C="$changed_cmd" L="$lint_cmd" Y="$type_cmd" FORCE="$force" node -e '
+T="$test_cmd" C="$changed_cmd" L="$lint_cmd" Y="$type_cmd" B="$base_branch" FORCE="$force" node -e '
 const fs = require("fs"); const f = process.argv[1];
 const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
 cfg.commands = cfg.commands && typeof cfg.commands === "object" ? cfg.commands : {};
@@ -66,6 +81,8 @@ for (const [k, v] of Object.entries(det)) {
   if (cfg.commands[k] && process.env.FORCE !== "1") continue;
   cfg.commands[k] = v; changed.push(k);
 }
+cfg.delivery = cfg.delivery && typeof cfg.delivery === "object" ? cfg.delivery : { mode: "pr", base: "main" };
+if (process.env.B && cfg.delivery.base !== process.env.B && (cfg.delivery.base === "main" || !cfg.delivery.base || process.env.FORCE === "1")) { cfg.delivery.base = process.env.B; changed.push("delivery.base=" + process.env.B); }
 if (changed.length) fs.writeFileSync(f, JSON.stringify(cfg, null, 2) + "\n");
 console.log(changed.length ? `detect-commands: wrote commands.{${changed.join(",")}} to ${f}` : "detect-commands: nothing to write (already set — use --force to overwrite)");
 ' "$cfg"

@@ -15,19 +15,46 @@
   "budget": {
     "max_dispatches_per_shift": 24,
     "max_parallel_subagents": 3,
-    "cost_per_dispatch_usd": { "haiku": 0.05, "sonnet": 0.3, "opus": 1.5 }
+    "max_tokens_per_shift": 0,
+    "cost_per_dispatch_usd": {
+      "haiku": 0.05,
+      "sonnet": 0.3,
+      "opus": 1.5
+    },
+    "price_per_mtok_usd": {
+      "opus": {
+        "input": 5,
+        "output": 25,
+        "cache_write": 6.25,
+        "cache_read": 0.5
+      },
+      "sonnet": {
+        "input": 3,
+        "output": 15,
+        "cache_write": 3.75,
+        "cache_read": 0.3
+      },
+      "haiku": {
+        "input": 1,
+        "output": 5,
+        "cache_write": 1.25,
+        "cache_read": 0.1
+      }
+    }
   },
-  "_budget_comment": "G7 dispatch ceiling + cost visibility. subagent-context.mjs (PreToolUse Task) counts this shift's `dispatch` ledger events and EXITS 2 (dispatch refused, wind-down message) once max_dispatches_per_shift is reached — raise it for one shift with --extend-budget budget.max_dispatches_per_shift=N. max_parallel_subagents is the batching width /loop honors (a hook cannot observe concurrency, so this one is prose-enforced). cost_per_dispatch_usd is a ROUGH per-model-tier table (tier read from agents/<name>.md `model:`) used only for the estimate printed by --start-shift and --status — replace with numbers from your own bills.",
+  "_budget_comment": "G7 dispatch ceiling + G21 real metering. subagent-context.mjs (PreToolUse Task) counts this shift's `dispatch` ledger events and EXITS 2 (dispatch refused, wind-down message) once max_dispatches_per_shift is reached — raise it for one shift with --extend-budget budget.max_dispatches_per_shift=N. max_parallel_subagents is the batching width /loop honors (a hook cannot observe concurrency, so this one is prose-enforced). max_tokens_per_shift (0 = unlimited): budget-stop.mjs sums this session's real usage (input+output+cache_write+cache_read tokens, per model) from the transcript_path JSONL at every Stop into loop.json budget.usage and posts the wind-down at the ceiling (--end-shift --reason budget_tokens). price_per_mtok_usd is the per-tier LIST price table (USD per million tokens; tier = opus|sonnet|haiku matched in the model id) — --status prints metered tokens × this table labeled \"list-price estimate\"; your bill may differ. cost_per_dispatch_usd is only the fallback \"rough estimate — no transcript\" (dispatch count × tier) printed when nothing was metered (e.g. --start-shift, or a hook run without a transcript).",
   "verify": {
-    "extra_agents": []
+    "extra_agents": [],
+    "ci_gate": "warn"
   },
-  "_verify_comment": "G7 opt-in verify agents. The default T3 spine is reviewer ∥ test-engineer + appsec-reviewer. `performance-engineer` and `threat-modeler` ship in agents/ but subagent-context.mjs refuses to dispatch them (exit 2) unless named here, e.g. [\"performance-engineer\", \"threat-modeler\"].",
+  "_verify_comment": "ci_gate (G19): what `check-gate.sh --ci` does on a PR. `warn` (default): open blocker/high rows are printed as CI annotations, exit 0 — a finding from an unrelated branch never fails your PR. `block`: exit 1, but ONLY for rows this branch added (git diff <merge-base>...HEAD of FINDINGS.md); the local milestone gate (no --ci) always counts every row. G7 opt-in verify agents. The default T3 spine is reviewer ∥ test-engineer + appsec-reviewer. `performance-engineer` and `threat-modeler` ship in agents/ but subagent-context.mjs refuses to dispatch them (exit 2) unless named here, e.g. [\"performance-engineer\", \"threat-modeler\"].",
   "milestone": {
     "gate_block_max": 3,
     "approval_ttl_hours": 72,
-    "milestone_iter_soft": 12
+    "milestone_iter_soft": 12,
+    "pr_check_ttl_sec": 600
   },
-  "_milestone_comment": "gate_block_max: after N consecutive milestone-gate blocks with no valid token, the block switches to the headless wind-down instruction and the following Stop is allowed — an unattended gated shift converges to a clean HANDOFF instead of looping. approval_ttl_hours: an --approve token expires after this many hours (expired tokens are never consumed — the gate re-blocks); 0 disables expiry.",
+  "_milestone_comment": "gate_block_max: after N consecutive milestone-gate blocks with no valid token, the block switches to the headless wind-down instruction and the following Stop is allowed — an unattended gated shift converges to a clean HANDOFF instead of looping. approval_ttl_hours: an --approve token expires after this many hours (expired tokens are never consumed — the gate re-blocks); 0 disables expiry. pr_check_ttl_sec (G20): in delivery.mode=pr the Stop hook consults `gh pr view` ONLY while a milestone gate is pending, at most once per this many seconds (result cached in loop.json pr_approval_cache with its timestamp; --end-shift refreshes it once). An ordinary Stop never calls gh or the network; --approve stays the offline path.",
   "session": {
     "lease_stale_sec": 900,
     "stale_after_sec": 259200
@@ -48,5 +75,5 @@
     "mode": "pr",
     "base": "main"
   },
-  "_delivery_comment": "mode=pr (default): the draft PR is the unit of done — release-manager pushes the feature branch and opens/updates a draft PR (gh pr create --draft), never merges; guard.mjs blocks `git push <remote> <base>`, `git merge` while on <base>, and `gh pr merge`; budget-stop.mjs treats a GitHub PR approval (gh pr view --json reviewDecision == APPROVED) as the milestone-gate approval, so a local --approve token is only needed without gh. mode=trunk: the old merge-to-<base>-when-green flow; guard's delivery rules are off. `base` is the protected branch name."
+  "_delivery_comment": "mode=pr (default): the draft PR is the unit of done — release-manager pushes the feature branch and opens/updates a draft PR (gh pr create --draft), never merges; guard.mjs blocks `git push <remote> <base>`, `git merge` while on <base>, and `gh pr merge`; budget-stop.mjs treats a GitHub PR approval (gh pr view --json reviewDecision == APPROVED) as the milestone-gate approval, so a local --approve token is only needed without gh. mode=trunk: the old merge-to-<base>-when-green flow; guard's delivery rules are off. `base` is the protected branch name — filled at install by scripts/detect-commands.sh --write (gh repo view, else origin/HEAD, else main); every script resolves it through scripts/base-ref.sh, never a hardcoded origin/main. guard.mjs allows a plain, non-interactive `git rebase <base>` / `origin/<base>` / --continue|--abort|--skip on a feature branch in both modes; -i, --onto, --exec, --root, --force-rebase, and any rebase while on <base> stay blocked."
 }

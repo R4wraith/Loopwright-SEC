@@ -1,8 +1,10 @@
 # loopwright-gate — the headless verify tier for delivery.mode=pr.
-# Install: copy to .github/workflows/loopwright-gate.yml (scripts/new-harness.sh does this
-# when .github/workflows/ has no file of that name). Runs on every PR: the harness's own
-# self-test, the FINDINGS milestone gate, an added-lines secret sweep, the project's fast
-# checks, and the test suite. The optional `review` job runs the read-only reviewer
+# Install: copy to .github/workflows/loopwright-gate.yml (scripts/new-harness.sh --profile full
+# or --with ci does this when .github/workflows/ has no file of that name). Runs on every PR:
+# the harness's own self-test, the FINDINGS gate (check-gate.sh --ci: warn by default, block opt-in
+# via loop-config.json verify.ci_gate and then only for rows this branch added), an added-lines secret sweep, the
+# project's fast checks, and the test suite. On a lite install (no loop runtime) the hook-suite,
+# findings-gate and evidence steps print "skipped" instead of failing. The optional `review` job runs the read-only reviewer
 # headlessly (`claude -p` via the official action) with --max-turns, a scoped
 # --allowedTools, and a job timeout — opt in with the repo variable LOOPWRIGHT_AI_REVIEW=true
 # and the secret ANTHROPIC_API_KEY. Fork PRs get no secrets, so the review job is skipped there.
@@ -24,6 +26,10 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # G19: every script resolves the base through .claude/scripts/base-ref.sh — this wins over
+      # loop-config.json delivery.base, so the diff is against the PR's real target branch.
+      LOOPWRIGHT_BASE_BRANCH: ${{ github.base_ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,10 +43,13 @@ jobs:
           set -e
           node .claude/hooks/guard.mjs --selftest | tail -n 1
           # directory mode is unreliable on some node builds — expand the glob explicitly
-          node --test .claude/hooks/*.test.mjs
+          if ls .claude/hooks/*.test.mjs >/dev/null 2>&1; then node --test .claude/hooks/*.test.mjs
+          else echo "hook test suites not installed (lite profile) — skipped"; fi
 
-      - name: Findings gate (no open blocker/high)
-        run: bash .claude/scripts/check-gate.sh
+      - name: Findings gate (warn by default; verify.ci_gate=block fails only on rows this branch added)
+        run: |
+          if [ -f .claude/scripts/check-gate.sh ]; then bash .claude/scripts/check-gate.sh --ci
+          else echo "check-gate.sh not installed (lite profile: no FINDINGS.md) — skipped"; fi
 
       - name: Secret sweep (lines added vs base)
         run: |
@@ -57,7 +66,9 @@ jobs:
 
       - name: Evidence (what the harness knows about this PR)
         if: always()
-        run: bash .claude/scripts/pr-evidence.sh --print
+        run: |
+          if [ -f .claude/scripts/pr-evidence.sh ]; then bash .claude/scripts/pr-evidence.sh --print
+          else echo "pr-evidence.sh not installed (lite profile) — skipped"; fi
 
   review:
     # Read-only reviewer, headless. Opt-in: repo variable LOOPWRIGHT_AI_REVIEW=true.

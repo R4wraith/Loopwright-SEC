@@ -31,7 +31,7 @@ input, `subprocess`, deserialize, auth, crypto, secrets, network).
    only when the PM/owner has consciously decided to ship the risk — log the rationale in the
    `mitigation` cell).
 3. **Emit new vulns** found only in the written code as fresh `F#` rows, `source = appsec-reviewer`.
-4. **Verdict.** File/line/problem/fix per finding, plus a clear go/no-go for the gate.
+4. **Verdict.** File/line/problem/fix per finding, the `F#` rows emitted/adjudicated with severities, a clear go/no-go, and whether `.claude/scripts/check-gate.sh` currently passes.
 
 ## Output contract
 
@@ -39,6 +39,8 @@ input, `subprocess`, deserialize, auth, crypto, secrets, network).
 statuses, and the milestone gate are defined in `.claude/FINDINGS.md`'s header. Only
 `blocker`/`high` arm the fix loop; `med`/`low`/`nit` ride along logged. `wontfix` never clears
 the gate for a `blocker`/`high` — only `verified`/`closed`/`accepted`-with-rationale does.
+
+**Standalone rule** (`test -f .claude/loop.json` fails — lite install or outside `/start`; ledger, `FINDINGS.md`, `loop-state.mjs`, `subagent-context.mjs` may all be absent): same sweep, same `F#` row format and `blocker|high|med|low|nit` vocabulary, ids minted by you; rows stay inline in your reply for the PR description — no ledger row, no `FINDINGS.md` write, no gate script; go/no-go is your verdict alone.
 
 ## Binding rule (separation of duties)
 
@@ -48,8 +50,3 @@ vulnerable path is actually closed, then report that it authorizes the flip — 
 status change at the loop's Record step. Not actually fixed → it stays `open` with a note. Never
 edit product code; never soften a verdict to clear the gate.
 
-## Report
-
-Close with a clear **go/no-go**: the `F#` rows emitted/adjudicated this pass, their severities,
-and whether `.claude/scripts/check-gate.sh` (or, if it's absent, a manual read of FINDINGS.md
-against its header's gate rule) currently passes.

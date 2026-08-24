@@ -32,6 +32,12 @@
 //
 // Ledger appends land BEFORE the loop.json write (§2.2 event-before-write invariant).
 //
+// Per-turn cost (G20): this hook spawns NO subprocess on an ordinary Stop — HEAD is read
+// from .git/ directly (journal-integrity.mjs); `git diff` runs only when HEAD moved;
+// `gh pr view` only while a milestone gate is pending and its cache is stale.
+// G21: real token usage is metered from the transcript (usage.mjs) into loop.json
+// budget.usage; budget.max_tokens_per_shift is a fourth shift ceiling.
+//
 // Error-handling convention (O4, carried from v2 and deliberately DIFFERENT from
 // guard.mjs): guard fails CLOSED because it is a PreToolUse safety gate; this hook
 // fails OPEN (allow the stop) on any internal error — a bug here must not wedge an
@@ -42,7 +48,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 
 import {
   gitBranchSoft,
@@ -61,6 +66,12 @@ import {
 } from './loop-state.mjs';
 import { appendEvent } from './ledger.mjs';
 import { checkJournal, projectDir } from './journal-integrity.mjs';
+import { prApprovalCached } from './pr-approval.mjs';
+import { meterUsage, usageTotals } from './usage.mjs';
+
+// G3/G20: the gh lookup lives in pr-approval.mjs (shared with loop-state --end-shift);
+// re-exported so the test surface stays put.
+export { ghCommand, prApproval } from './pr-approval.mjs';
 
 // ---------------------------------------------------------------------------
 // Paths (env-overridable for tests; default to the skeleton layout)
@@ -153,6 +164,14 @@ function evaluateBudget(state, eff) {
   if (wallClock >= eff.shift.max_wall_clock_sec) {
     return { scope: 'shift', used: `${wallClock}s/${eff.shift.max_wall_clock_sec}s active`, endReason: 'budget_time' };
   }
+  // G21: metered tokens (input+output+cache) from the session transcript vs
+  // budget.max_tokens_per_shift (0 = unlimited). Only ever a floor: an unreadable
+  // transcript meters nothing and cannot trip this.
+  const maxTok = (eff.budget && eff.budget.max_tokens_per_shift) || 0;
+  if (maxTok > 0) {
+    const tokens = usageTotals(state.budget && state.budget.usage).total.all;
+    if (tokens >= maxTok) return { scope: 'shift', used: `${tokens}/${maxTok} tokens`, endReason: 'budget_tokens' };
+  }
   const rt = state.run_totals || {};
   const totals = {
     shifts: rt.shifts || 0,
@@ -185,60 +204,13 @@ function budgetBlockReason(verdict) {
 }
 
 // ---------------------------------------------------------------------------
-// G3: in delivery.mode=pr a GitHub PR approval IS the milestone-gate approval — the
-// human steers from the PR review, not from a local --approve token. Read via
-// `gh pr view --json …` (no gh / no PR / not approved ⇒ the local token path stands).
-// One approval clears one gate: the approved head sha is remembered in loop.json so a
-// stale APPROVED decision cannot pre-clear the next milestone's gate.
-// LOOPWRIGHT_GH_BIN: `off` disables the lookup; a JSON array (["node","fake.mjs"]) or a
-// bare command replaces `gh` (tests — never network).
+// G3/G20: in delivery.mode=pr a GitHub PR approval IS the milestone-gate approval.
+// The lookup (pr-approval.mjs) is consulted ONLY while a gate is pending and never
+// more than once per milestone.pr_check_ttl_sec — the result is cached in loop.json
+// (pr_approval_cache). An ordinary Stop makes no network call. One approval clears
+// one gate: the approved head sha is remembered (pr_approval_head) so a stale
+// APPROVED decision cannot pre-clear the next milestone's gate.
 // ---------------------------------------------------------------------------
-
-export function ghCommand(env = process.env) {
-  const raw = env.LOOPWRIGHT_GH_BIN;
-  if (raw === 'off') return null;
-  if (!raw) return ['gh'];
-  if (raw.trim().startsWith('[')) {
-    try {
-      const arr = JSON.parse(raw);
-      if (Array.isArray(arr) && arr.length && arr.every((x) => typeof x === 'string')) return arr;
-    } catch {
-      /* fall through */
-    }
-  }
-  return [raw];
-}
-
-/** {approved, login, head, number, url} or {approved:false, error} — never throws. */
-export function prApproval({ cwd, env = process.env } = {}) {
-  const cmd = ghCommand(env);
-  if (!cmd) return { approved: false, error: 'gh lookup disabled (LOOPWRIGHT_GH_BIN=off)' };
-  const r = spawnSync(cmd[0], [...cmd.slice(1), 'pr', 'view', '--json', 'number,url,reviewDecision,headRefOid,reviews'], {
-    cwd,
-    encoding: 'utf8',
-    env,
-    timeout: 15000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (r.error) return { approved: false, error: `${cmd[0]} not runnable (${r.error.code || r.error.message}) — approve locally with --approve` };
-  if (r.status !== 0) return { approved: false, error: `gh pr view failed: ${(r.stderr || '').trim().split('\n')[0] || `exit ${r.status}`}` };
-  let j;
-  try {
-    j = JSON.parse(r.stdout);
-  } catch {
-    return { approved: false, error: 'gh pr view returned non-JSON' };
-  }
-  const approved = j.reviewDecision === 'APPROVED';
-  const last = Array.isArray(j.reviews) ? [...j.reviews].reverse().find((v) => v && v.state === 'APPROVED') : null;
-  return {
-    approved,
-    login: (last && last.author && last.author.login) || null,
-    head: j.headRefOid || null,
-    number: j.number ?? null,
-    url: j.url || null,
-    decision: j.reviewDecision || null,
-  };
-}
 
 const PR_GATE_CLAUSE =
   ' delivery.mode=pr: a GitHub approval on the open PR (`gh pr review --approve`, or the Approve button) also clears this gate at the next Stop — ' +
@@ -366,6 +338,16 @@ function main() {
       return;
     }
 
+    // 3b. G21: meter real usage from the session transcript (incremental, bounded,
+    // fail-open). Persisted with whatever write follows; never a reason to block by itself.
+    {
+      const tp = payload && typeof payload.transcript_path === 'string' ? payload.transcript_path : null;
+      const m = meterUsage(state.budget && state.budget.usage, { transcriptPath: tp, sid, now });
+      if (m.error) process.stderr.write(`budget-stop: usage not metered (${m.error}) — --status falls back to the dispatch estimate
+`);
+      else state = { ...state, budget: { ...(state.budget || {}), usage: m.usage } };
+    }
+
     // 4. BUDGET (shift, then run) — before the gate (R8).
     const verdict = evaluateBudget(state, eff);
     if (verdict) {
@@ -406,7 +388,11 @@ function main() {
       // spawn per gated Stop, never on an ordinary Stop).
       let pr = null;
       if (gatePending && !tokenOk && config.delivery.mode === 'pr') {
-        const look = prApproval({ cwd: projectDir() });
+        const c = prApprovalCached(state, { now, ttlSec: eff.milestone.pr_check_ttl_sec, cwd: projectDir() });
+        state = c.state;
+        const look = c.look;
+        if (c.fromCache) process.stderr.write(`budget-stop: PR approval served from cache (${c.age}s old, ttl ${eff.milestone.pr_check_ttl_sec}s) — no gh call
+`);
         if (look.approved && look.head && look.head !== state.pr_approval_head) pr = look;
         else if (look.approved) process.stderr.write(`budget-stop: PR approval at ${look.head} was already used for a previous gate — a fresh approval is needed\n`);
         else process.stderr.write(`budget-stop: no PR approval yet (${look.error || look.decision || 'not approved'})\n`);

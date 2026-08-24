@@ -5,7 +5,8 @@
 # in test files — and secret-allowlist.txt as the PostToolUse hook and check.sh). If node
 # is missing, a pure-grep fallback extracts only the regex field (3rd+) from the pattern
 # file (no per-file exclusions), running i-flagged rules with grep -i. Fail-closed: a
-# missing pattern file blocks the commit.
+# missing pattern file blocks the commit (the one real problem); a missing node or
+# hooks/secret-scan.mjs prints one SKIP line and takes the grep fallback.
 # Set PRECOMMIT_FORCE_GREP=1 to force the fallback path (used by the test suite).
 root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$root" || { echo "cannot resolve project root" >&2; exit 1; }
@@ -17,12 +18,13 @@ patterns=".claude/hooks/secret-patterns.txt"
 diff="$(git diff --cached -U0 --no-color -- . ':(exclude).claude/hooks')"
 added="$(printf '%s\n' "$diff" | grep -E '^\+' | grep -Ev '^\+\+\+ ' | sed 's/^+//')"
 [ -z "$added" ] && exit 0
-if [ -z "${PRECOMMIT_FORCE_GREP:-}" ] && command -v node >/dev/null 2>&1; then
+if [ -z "${PRECOMMIT_FORCE_GREP:-}" ] && command -v node >/dev/null 2>&1 && [ -f .claude/hooks/secret-scan.mjs ]; then
   if ! printf '%s\n' "$diff" | node .claude/hooks/secret-scan.mjs --diff; then
     echo "pre-commit BLOCKED: possible secret in staged changes (file + rule above; line numbers count that file's added lines)." >&2
     exit 1
   fi
 else
+  [ -n "${PRECOMMIT_FORCE_GREP:-}" ] || echo "[pre-commit] SKIP: node or .claude/hooks/secret-scan.mjs absent — grep fallback (no per-file exclusions)"
   cs="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 !~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
   ci="$(awk '!/^[[:space:]]*#/ && NF>=3 && $2 ~ /i/ { sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, ""); print }' "$patterns")"
   hit=0

@@ -51,11 +51,10 @@ Severities, statuses, and the milestone gate are defined in FINDINGS.md's header
 one-line concrete proposal, not a restatement of the threat. Non-material observations (things
 considered and ruled out as low-stakes) go to chat, not rows — don't pad the ledger.
 
+Close with a clear **go/no-go**: the `F#` rows you emitted, their severity, and whether any `blocker`/`high` is unresolved (`.claude/scripts/check-gate.sh` refuses such a milestone).
+
+**Standalone rule** (`test -f .claude/loop.json` fails — lite install or outside `/start`; ledger, `FINDINGS.md`, `loop-state.mjs`, `subagent-context.mjs` may all be absent): same STRIDE pass, same row format and severity vocabulary, ids minted by you; rows stay inline in your reply for the PR description — no ledger, no gate script.
+
 Binding rule: you never flip a finding to `verified` — that is the independent re-verifier's job
 (`appsec-reviewer`/`reviewer`), never the agent that authored the mitigation.
 
-## Report
-
-Close with a clear **go/no-go** against the ledger gate: the `F#` rows you emitted, their
-severity, and whether any `blocker`/`high` is unresolved (the milestone gate,
-`.claude/scripts/check-gate.sh`, refuses to pass a milestone with any open).

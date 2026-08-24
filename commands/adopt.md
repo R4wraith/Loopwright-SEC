@@ -25,19 +25,29 @@ numbers, a milestone name, or 3–8 lines pasted) the loop should land first.
 
 ## 2 — Install additively
 ```
-bash "${CLAUDE_PLUGIN_ROOT}/scripts/new-harness.sh" <repo> --merge
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/new-harness.sh" <repo> --merge --dry-run     # show the plan
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/new-harness.sh" <repo> --merge               # lite profile
 ```
-`--merge` (the default for an existing repo — header of the script has the exact rules) deep-merges
-`settings.json` (your hooks kept and first, ours appended; `permissions.deny` unioned; your `allow`
-untouched), never overwrites an existing command/agent (ours lands as `loopwright-<name>.md`), and
-appends a ≤12-line `## Loopwright loop` section to the root `CLAUDE.md` instead of writing a second
-constitution. It also fills `loop-config.json` `commands.*` from the toolchain, baselines the secret
-scan (`hooks/secret-allowlist.txt`) so `.env`/fixtures don't trip it, appends the per-machine paths to
-the root `.gitignore`, and installs `.github/workflows/loopwright-gate.yml` only if absent. Tell the
-user what the script printed (kept / renamed / merged), then check `git status` — everything it
+Show the user the `--dry-run` plan (files to add, hooks to wire, anything outside `.claude/`) and
+ask which footprint they want before writing:
+- **lite (default)** — guard + secret-scan hooks, `githooks/pre-commit` (not wired), `/quick`,
+  `reviewer` + `test-engineer`, `check.sh`/`run-tests.sh` with `loop-config.json` `commands.*`,
+  `flaky-tests.txt`, a short README. Nothing outside `.claude/` except the CLAUDE.md section; no
+  journals, no loop, no CI workflow. Steps 3–4 below shrink to "guard rules + verify green".
+- **`--with loop,journal`** — the autonomous loop (`/start`, `/loop`, `/shift`, ledger, journals; adds the
+  root `.gitignore` lines). **`--with githooks`** adds pre-push; **`--with ci`** adds
+  `.github/workflows/loopwright-gate.yml` (only if absent). `--profile full` = all of them.
+`--merge` (header of the script has the exact rules) deep-merges `settings.json` (your hooks kept and
+first, only the profile's hooks appended; `permissions.deny` unioned; your `allow` untouched), never
+overwrites an existing command/agent (ours lands as `loopwright-<name>.md`), and appends a short
+`## Loopwright` section to the root `CLAUDE.md` instead of writing a second constitution. It also fills
+`loop-config.json` `commands.*` from the toolchain and baselines the secret scan
+(`hooks/secret-allowlist.txt`) so `.env`/fixtures don't trip it. It never sets `core.hooksPath`. Tell
+the user what the script printed (kept / renamed / merged), then check `git status` — everything it
 touched should be additive.
 
-## 3 — Seed the journal from the repo (no keystone, no D2)
+## 3 — Seed the journal from the repo (no keystone, no D2) — only with `--with journal`/`loop`
+Lite install: skip to the **Guard rules** bullet at the end of this section.
 - **`CODEMAP.md` Modules** — one row per real boundary from the code tree: workspace packages,
   top-level `src/*` / `apps/*` / `packages/*`, `go.mod` / `Cargo` workspace members. `responsibility`
   from the package README or the entry file's header; `depends on` from the manifest's internal deps.
@@ -68,7 +78,10 @@ without touching product code — if the secret sweep hits, re-run `node .claude
 · `grep -rn '{{' .claude` empty · `git status` shows only additions plus the CLAUDE.md/.gitignore appends.
 
 ## 5 — Hand off
-Tell the user: commit the `.claude/` folder on a branch and open it as a PR like any change; then
+Tell the user: commit the `.claude/` folder on a branch and open it as a PR like any change. Lite:
+that's it — `/quick` for small changes, dispatch `reviewer`/`test-engineer` when a change warrants it,
+`git config core.hooksPath .claude/githooks` (or chain from husky/lefthook) if they want the pre-commit
+secret gate, and `new-harness.sh . --merge --with loop,ci --dry-run` when they want more. With the loop:
 `/start` opens the run at `M-adopt` (no language stop) and `/loop` claims the first backlog task.
 Outside a shift nothing changes for the team — only guard + secret-scan are on. Milestone = the
 backlog PRs merged with CI green; a PR approval clears the gate.

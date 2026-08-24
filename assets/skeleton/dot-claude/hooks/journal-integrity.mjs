@@ -33,7 +33,7 @@
 // Fail-safe: not a git repo, git not on PATH, or any internal error => log to stderr
 // and no-op. LOOPWRIGHT_HOOKS=0 disables it (exit 0 + stderr).
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -118,6 +118,58 @@ function gitIn(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 }
 
+/** G20: resolve HEAD's sha by reading .git/ directly — no subprocess on the per-turn
+ * path. Handles a `.git` file (worktrees/submodules: `gitdir: <path>`), a symbolic
+ * HEAD via loose refs or packed-refs, and a detached HEAD. Returns null when it
+ * cannot be sure (the caller then falls back to one `git rev-parse HEAD`). */
+export function readHeadSha(cwd) {
+  try {
+    let gitDir = path.join(cwd, '.git');
+    let st = statSync(gitDir);
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitDir, 'utf8'));
+      if (!m) return null;
+      gitDir = path.resolve(cwd, m[1].trim());
+      st = statSync(gitDir);
+    }
+    if (!st.isDirectory()) return null;
+    const head = readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    if (isValidSha(head)) return head;
+    const ref = /^ref:\s*(\S+)$/.exec(head);
+    if (!ref) return null;
+    const refName = ref[1];
+    // Loose ref first (it beats packed-refs when both exist). A worktree's gitDir has
+    // `commondir` pointing at the shared refs.
+    let common = gitDir;
+    try {
+      const cd = readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+      if (cd) common = path.resolve(gitDir, cd);
+    } catch {
+      /* not a linked worktree */
+    }
+    for (const base of [gitDir, common]) {
+      try {
+        const v = readFileSync(path.join(base, refName), 'utf8').trim();
+        if (isValidSha(v)) return v;
+      } catch {
+        /* try next */
+      }
+    }
+    try {
+      for (const line of readFileSync(path.join(common, 'packed-refs'), 'utf8').split('\n')) {
+        if (!line || line[0] === '#' || line[0] === '^') continue;
+        const sp = line.indexOf(' ');
+        if (sp > 0 && line.slice(sp + 1).trim() === refName && isValidSha(line.slice(0, sp))) return line.slice(0, sp);
+      }
+    } catch {
+      /* no packed-refs */
+    }
+    return null; // unborn branch or something exotic — let git decide
+  } catch {
+    return null;
+  }
+}
+
 function readStdinSync() {
   try {
     return readFileSync(0, 'utf8');
@@ -144,14 +196,16 @@ function block(reason) {
  * `advisory` is the block reason (string) or null. `changed` says whether the
  * returned state differs from the input and needs a writeState. Never throws:
  * not-a-repo / git missing / any error ⇒ {state, advisory:null, changed:false}
- * with a greppable stderr line. Performs at most 3 git spawns (rev-parse HEAD,
- * diff --name-only, rev-parse ^{tree}) and only when HEAD moved.
+ * with a greppable stderr line. HEAD is read from .git/ without a spawn (readHeadSha);
+ * git runs (diff --name-only, rev-parse ^{tree}) only when HEAD moved.
  */
 export function checkJournal({ state, ledger, sid = 'cli', cwd = projectDir() }) {
   const noop = { state, advisory: null, changed: false };
   let currentHead;
   try {
-    currentHead = gitIn(cwd, ['rev-parse', 'HEAD']);
+    // G20: zero spawns on the ordinary turn — .git/ is read directly; git itself only
+    // when that is inconclusive (unborn branch, exotic layout).
+    currentHead = readHeadSha(cwd) || gitIn(cwd, ['rev-parse', 'HEAD']);
   } catch (e) {
     process.stderr.write(`journal-integrity: not a git repo (or git unavailable), no-op: ${e.message}\n`);
     return noop;

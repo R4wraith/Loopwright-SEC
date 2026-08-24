@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { changedPathsTouchJournal, isValidSha, checkJournal, lastLedgerCommitSha, shiftLive } from './journal-integrity.mjs';
+import { changedPathsTouchJournal, isValidSha, checkJournal, lastLedgerCommitSha, shiftLive, readHeadSha } from './journal-integrity.mjs';
 import { appendEvent, readLedger } from './ledger.mjs';
 import { freshState } from './loop-state.mjs';
 
@@ -485,6 +485,38 @@ test('checkJournal (pure): not a git repo → {advisory:null, changed:false}; sh
     assert.equal(lastLedgerCommitSha(events), 'b'.repeat(40), 'a later shift start moves the watermark');
     assert.equal(shiftLive(state), true);
     assert.equal(shiftLive(s3()), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G20: HEAD is read from .git/ without spawning git on the per-turn path
+// ---------------------------------------------------------------------------
+
+test('readHeadSha matches `git rev-parse HEAD` for loose refs, packed refs, a detached HEAD, and a linked worktree; null outside a repo', () => {
+  const dir = tmpDir();
+  try {
+    initRepo(dir);
+    assert.equal(readHeadSha(dir), head(dir), 'loose ref');
+    git(dir, ['pack-refs', '--all']);
+    assert.equal(readHeadSha(dir), head(dir), 'packed ref');
+    writeFileSync(path.join(dir, 'code.txt'), 'v1\n', 'utf8');
+    git(dir, ['commit', '-q', '-am', 'v1']);
+    assert.equal(readHeadSha(dir), head(dir), 'loose ref beats the stale packed one');
+    git(dir, ['checkout', '-q', '--detach', 'HEAD~1']);
+    assert.equal(readHeadSha(dir), head(dir), 'detached HEAD');
+    const wt = path.join(dir, 'wt');
+    git(dir, ['worktree', 'add', '-q', wt, '-b', 'side']);
+    assert.equal(readHeadSha(wt), head(wt), 'linked worktree (.git file + commondir)');
+    const empty = tmpDir();
+    try {
+      assert.equal(readHeadSha(empty), null, 'not a repo');
+      git(empty, ['init', '-q']);
+      assert.equal(readHeadSha(empty), null, 'unborn branch => null (caller falls back to git)');
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

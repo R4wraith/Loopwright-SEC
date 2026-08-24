@@ -79,6 +79,7 @@ function envFor(dir, extra = {}) {
     LOOPWRIGHT_PROJECT_DIR: dir,
     LOOPWRIGHT_AGENTS_DIR: path.join(dir, 'agents'),
     LOOPWRIGHT_OPERATOR: 'testop',
+    LOOPWRIGHT_GH_BIN: 'off', // G20: never a real gh from tests; PR tests override with a fake
     ...extra,
   };
 }
@@ -112,7 +113,18 @@ test('DEFAULT_CONFIG carries the v3 nested shape with the pinned values (§5.1)'
   assert.equal(DEFAULT_CONFIG.shift.max_wall_clock_sec, 21600);
   assert.equal(DEFAULT_CONFIG.shift.idle_gap_cap_sec, 600);
   assert.deepEqual(DEFAULT_CONFIG.run, { max_shifts: 0, max_iterations: 60, max_active_seconds: 0 });
-  assert.deepEqual(DEFAULT_CONFIG.budget, { max_dispatches_per_shift: 24, max_parallel_subagents: 3, cost_per_dispatch_usd: { haiku: 0.05, sonnet: 0.3, opus: 1.5 } });
+  assert.deepEqual(DEFAULT_CONFIG.budget, {
+    max_dispatches_per_shift: 24,
+    max_parallel_subagents: 3,
+    max_tokens_per_shift: 0,
+    cost_per_dispatch_usd: { haiku: 0.05, sonnet: 0.3, opus: 1.5 },
+    price_per_mtok_usd: {
+      opus: { input: 5, output: 25, cache_write: 6.25, cache_read: 0.5 },
+      sonnet: { input: 3, output: 15, cache_write: 3.75, cache_read: 0.3 },
+      haiku: { input: 1, output: 5, cache_write: 1.25, cache_read: 0.1 },
+    },
+  });
+  assert.equal(DEFAULT_CONFIG.milestone.pr_check_ttl_sec, 600, 'G20: gh is consulted at most once per TTL, never per turn');
   assert.deepEqual(DEFAULT_CONFIG.verify.extra_agents, [], 'G7: performance-engineer/threat-modeler are opt-in');
   assert.equal(DEFAULT_CONFIG.milestone.gate_block_max, 3);
   assert.equal(DEFAULT_CONFIG.milestone.approval_ttl_hours, 72);
@@ -709,7 +721,7 @@ test('--start-shift resets per-shift fields, PRESERVES watermarks/approvals, inc
     assert.equal(cli(dir, ['--end-shift']).status, 0);
 
     const r = cli(dir, ['--start-shift', '--operator', 'nightop', '--mode', 'headless', '--budget-iters', '7']);
-    assert.match(r.stdout, /budget: 0\/7 iterations · 0\/24 dispatches · ~\$0\.00 est · 0\/21600s active · ≤3 parallel/, 'G7: ceilings printed before the shift starts');
+    assert.match(r.stdout, /budget: 0\/7 iterations · 0\/24 dispatches · ~\$0\.00 rough estimate — no transcript · 0\/21600s active · ≤3 parallel/, 'G7: ceilings printed before the shift starts');
     assert.equal(r.status, 0, r.stderr);
     const after = readJson(path.join(dir, 'loop.json'));
     assert.equal(after.shift_id, 's-002');
@@ -1520,7 +1532,7 @@ test('dispatchStats counts only this shift, tiers by agent model, estimates cost
   assert.equal(st.est_usd, 1.85);
   assert.equal(dispatchStats(events, null, DEFAULT_CONFIG.budget).count, 0, 'no shift ⇒ nothing counted');
   const line = budgetLine({ iteration: 3, active_seconds: 600 }, effectiveBudget(DEFAULT_CONFIG, null), st);
-  assert.equal(line, 'budget: 3/12 iterations · 3/24 dispatches (1 haiku · 1 sonnet · 1 opus) · ~$1.85 est · 600/21600s active · ≤3 parallel');
+  assert.equal(line, 'budget: 3/12 iterations · 3/24 dispatches (1 haiku · 1 sonnet · 1 opus) · ~$1.85 rough estimate — no transcript · 600/21600s active · ≤3 parallel');
 });
 
 test('agentModelResolver reads model: from agents/<name>.md frontmatter, defaults to sonnet, rejects unsafe names', () => {
@@ -1549,12 +1561,77 @@ test('--status prints dispatches used vs ceiling + cost estimate for the live sh
     appendEvent(ledgerPath(dir), { run: st.run_id, shift: 's-other', session: 's', actor: 'hook:subagent-context' }, 'dispatch', { agent: 'reviewer', task: 'T1' });
     const h = cli(dir, ['--status']);
     assert.equal(h.status, 0, h.stderr);
-    assert.match(h.stdout, /budget: 0\/12 iterations · 2\/24 dispatches \(2 sonnet\) · ~\$0\.60 est · 0\/21600s active · ≤3 parallel/);
+    assert.match(h.stdout, /budget: 0\/12 iterations · 2\/24 dispatches \(2 sonnet\) · ~\$0\.60 rough estimate — no transcript · 0\/21600s active · ≤3 parallel/);
     const j = JSON.parse(cli(dir, ['--status', '--json']).stdout);
-    assert.deepEqual(j.shift.dispatches, { used: 2, ceiling: 24, by_model: { haiku: 0, sonnet: 2, opus: 0 }, est_usd: 0.6, max_parallel: 3 });
+    assert.deepEqual(j.shift.dispatches, { used: 2, ceiling: 24, by_model: { haiku: 0, sonnet: 2, opus: 0 }, est_usd: 0.6, est_kind: 'rough estimate — no transcript', max_parallel: 3 });
+    assert.equal(j.shift.usage, null, 'G21: nothing metered yet => usage null, cost labeled a rough estimate');
+    assert.match(h.stdout, /usage: not metered yet/);
     assert.equal(cli(dir, ['--extend-budget', 'budget.max_dispatches_per_shift=40', '--operator', 'ofek']).status, 0, 'budget scope is extendable');
     assert.match(cli(dir, ['--status']).stdout, /2\/40 dispatches/);
     assert.equal(cli(dir, ['--extend-budget', 'budget.cost_per_dispatch_usd=1']).status, 1, 'non-numeric key refused');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G20/G21: honest cost figures + PR cache at the shift boundary
+// ---------------------------------------------------------------------------
+
+test('--status with metered usage prints tokens + "list-price estimate" (text and --json); --end-shift accepts budget_tokens', () => {
+  const dir = tmpDir();
+  try {
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const st = readJson(path.join(dir, 'loop.json'));
+    st.budget.usage = {
+      sessions: { S1: { transcript_path: 'x.jsonl', offset: 10, last_msg_id: 'm', by_model: { 'claude-sonnet-4-6': { input: 1000000, output: 100000, cache_write: 0, cache_read: 0, requests: 3 } } } },
+      partial: false,
+      updated_at: 1,
+    };
+    writeState(path.join(dir, 'loop.json'), st);
+    writeFileSync(path.join(dir, 'loop-config.json'), JSON.stringify({ budget: { max_tokens_per_shift: 5000000 } }), 'utf8');
+    const h = cli(dir, ['--status']);
+    assert.equal(h.status, 0, h.stderr);
+    // sonnet list: 1,000,000 × $3/M + 100,000 × $15/M = $4.50
+    assert.match(h.stdout, /~\$4\.50 list-price estimate \(1100000\/5000000 tokens\)/, 'budget line switches from the dispatch guess to metered tokens');
+    assert.match(h.stdout, /usage: 1,100,000\/5,000,000 tokens \(1,000,000 in · 100,000 out · 0 cache-read · 0 cache-write; 3 sonnet req\) · ~\$4\.50 list-price estimate/);
+    assert.ok(!/rough estimate/.test(h.stdout), 'no "rough estimate" once real usage exists');
+    const j = JSON.parse(cli(dir, ['--status', '--json']).stdout);
+    assert.equal(j.shift.usage.est_kind, 'list-price estimate');
+    assert.equal(j.shift.usage.est_usd, 4.5);
+    assert.equal(j.shift.usage.all, 1100000);
+    assert.equal(j.shift.usage.ceiling, 5000000);
+    assert.equal(j.shift.dispatches.est_kind, 'rough estimate — no transcript');
+    const e = cli(dir, ['--end-shift', '--reason', 'budget_tokens']);
+    assert.equal(e.status, 0, e.stderr);
+    assert.match(e.stdout, /ended \(budget_tokens\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] --end-shift with a pending gate refreshes pr_approval_cache once (shift boundary); --status prints the cached PR line with its age; trunk mode prints none', () => {
+  const dir = tmpDir();
+  try {
+    assert.equal(cli(dir, ['--init']).status, 0);
+    const marker = path.join(dir, 'gh-calls.txt');
+    const script = path.join(dir, 'gh.mjs');
+    writeFileSync(script, "import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.FAKE_GH_MARKER, 'x\\n');\nprocess.stdout.write(JSON.stringify({ number: 3, url: 'u', reviewDecision: 'APPROVED', headRefOid: 'abc123def4', reviews: [{ state: 'APPROVED', author: { login: 'zoe' } }] }));\n", 'utf8');
+    const gh = { LOOPWRIGHT_GH_BIN: JSON.stringify([process.execPath, script]), FAKE_GH_MARKER: marker };
+    assert.match(cli(dir, ['--status'], gh).stdout, /pr: not checked yet/);
+    assert.ok(!existsSync(marker), '--status never spawns gh');
+    let st = readJson(path.join(dir, 'loop.json'));
+    st.milestone_gate = 'pending-approval';
+    writeState(path.join(dir, 'loop.json'), st);
+    const e = cli(dir, ['--end-shift', '--reason', 'milestone_gate'], gh);
+    assert.equal(e.status, 0, e.stderr);
+    assert.match(e.stdout, /pr: #3 APPROVED @abc123def4 by zoe \(checked 0s ago\)/);
+    assert.equal(readFileSync(marker, 'utf8').split('\n').filter(Boolean).length, 1, 'exactly one gh call at the boundary');
+    st = readJson(path.join(dir, 'loop.json'));
+    assert.equal(st.pr_approval_cache.approved, true);
+    assert.match(cli(dir, ['--status'], gh).stdout, /pr: #3 APPROVED @abc123def4 by zoe \(checked \d+s ago\)/);
+    writeFileSync(path.join(dir, 'loop-config.json'), JSON.stringify({ delivery: { mode: 'trunk' } }), 'utf8');
+    assert.ok(!/^pr: /m.test(cli(dir, ['--status'], gh).stdout), 'trunk mode: no PR line');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

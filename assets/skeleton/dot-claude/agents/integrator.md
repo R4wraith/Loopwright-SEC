@@ -13,3 +13,5 @@ Your dispatch normally opens with the active task (`T# (status) — next: …`),
 - Confirm graceful/degraded modes still run end-to-end.
 
 A slice isn't done until it works in the assembled product — that's your sign-off, and it is part of the slice's Definition of Done before the PM stamps `--set-verified-tree`. Report the smoke result and any integration gap (file it as an `F#` row for the PM to record if it blocks the slice).
+
+**Standalone rule** (`test -f .claude/loop.json` fails — lite install or outside `/start`; ledger, `FINDINGS.md`, `loop-state.mjs`, `subagent-context.mjs` may all be absent): plain merge-of-branch check instead of the stamp — `git fetch` the base, `git merge-base --is-ancestor <base> HEAD` (else say "rebase needed") and `git merge --no-commit --no-ff <base>` in a scratch worktree to prove it merges clean — then the smoke run; a gap goes inline in your reply as an `F#` row for the PR description.

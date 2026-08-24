@@ -30,6 +30,19 @@ table below maps the two.
   root `CLAUDE.md` instead of a second constitution. Documented as the mode for any existing repo.
 - `scripts/selftest.sh` reproduces every README "Verified" claim (real test count, CLAUDE.md ≤60
   lines, no placeholder leak, the `--merge` preservation proof).
+- Install profiles (`new-harness.sh --profile lite|full`, `--with ci,githooks,journal,loop`, `--dry-run`):
+  `--merge` and `/loopwright:adopt` now land the **lite** footprint by default (`assets/skeleton/profiles/lite.txt`
+  — guard + secret-scan hooks, pre-commit secret gate, `/quick`, reviewer + test-engineer, configurable
+  `check.sh`/`run-tests.sh`, flaky quarantine; ~19 files, nothing under `.github/`, no root `.gitignore`
+  edit, no `core.hooksPath`); journals, the loop runtime, pre-push and the CI workflow are opt-ins.
+  `--dry-run` prints the exact plan. New skeleton command `/quick` (the T0 hatch). `selftest.sh` exercises
+  lite, full, dry-run and the `--with loop` upgrade.
+- **Standalone rule (G18, checklist #22).** Every agent brief carries a ≤4-line `**Standalone rule**` block
+  (canonical in `references/agent-roster.md`): `test -f .claude/loop.json` fails → findings inline in the reply
+  (same `F#` row + severity vocabulary, no ledger), release-manager commits the pathspec + pushes + draft PR
+  with no stamp, integrator does a plain merge-of-branch check. `check.sh`, `check-gate.sh`, `run-tests.sh`,
+  `pr-evidence.sh`, `pre-commit`, `pre-push` print one `SKIP:` line per absent optional dependency and exit 0;
+  a missing `secret-patterns.txt` still fails closed. `selftest.sh` step 8 probes all of it.
 
 ### Changed
 - Skeleton `CLAUDE.md`: `{{GIT_CONVENTIONS}}` replaces the hard-coded commit/tag/merge style; the D2

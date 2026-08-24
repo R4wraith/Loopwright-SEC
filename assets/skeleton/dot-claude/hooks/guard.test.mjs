@@ -502,7 +502,7 @@ describe('G3 delivery rules — delivery.mode=pr keeps the agent off the base br
     test(`[pr] denies: ${cmd}`, () => {
       const r = isDestructive(cmd, DELIVERY_CTX);
       assert.equal(r.denied, true, `expected deny for: ${cmd}`);
-      assert.match(r.reason, /delivery\.mode=pr/);
+      assert.match(r.reason, /delivery\.mode=pr|history rewrite|rewrites the base|unresolvable current branch/);
     });
   }
   for (const cmd of DELIVERY_ALLOW_VECTORS) {
@@ -520,6 +520,45 @@ describe('G3 delivery rules — delivery.mode=pr keeps the agent off the base br
     assert.equal(isDestructive('git push', pr('main')).denied, true);
     assert.equal(isDestructive('git push origin HEAD', pr('main')).denied, true);
     assert.equal(isDestructive('git push -u origin', pr('main')).denied, true);
+  });
+
+  describe('G19 rebase — plain rebase onto the base is allowed on a feature branch, in both modes', () => {
+    const trunk = (branch = 'feature/x', base = 'main') => ({ delivery: { mode: 'trunk', base }, branch: () => branch });
+    test('allowed in trunk mode too (the rule is about history, not delivery)', () => {
+      for (const c of ['git rebase main', 'git rebase origin/main', 'git rebase --continue', 'git rebase --abort']) {
+        assert.equal(isDestructive(c, trunk()).denied, false, c);
+      }
+    });
+    test('base is configurable: rebase onto master allowed when base=master; onto main then denied', () => {
+      assert.equal(isDestructive('git rebase origin/master', pr('feature/x', 'master')).denied, false);
+      assert.equal(isDestructive('git rebase upstream/master', pr('feature/x', 'master')).denied, false);
+      const r = isDestructive('git rebase origin/main', pr('feature/x', 'master'));
+      assert.equal(r.denied, true);
+      assert.match(r.reason, /rebase only onto the base branch 'master'/);
+    });
+    test('while ON the base branch every rebase is denied (that rewrites the base)', () => {
+      const r = isDestructive('git rebase origin/main', pr('main'));
+      assert.equal(r.denied, true);
+      assert.match(r.reason, /while on 'main'/);
+      assert.equal(isDestructive('git rebase main', trunk('main')).denied, true);
+    });
+    test('unresolvable current branch (detached HEAD) => denied, fail-closed', () => {
+      assert.equal(isDestructive('git rebase origin/main', pr(null)).denied, true);
+    });
+    test('no ctx at all => denied (fail-closed; the hook always passes ctx)', () => {
+      assert.equal(isDestructive('git rebase origin/main').denied, true);
+    });
+    test('interactive / --onto / --exec / force / extra positional / bare stay denied, reason names the fix', () => {
+      for (const c of ['git rebase -i origin/main', 'git rebase --onto main a b', 'git rebase --exec "x" main', 'git rebase --force-rebase main', 'git rebase main feature/y', 'git rebase', 'git rebase --continue --quiet -i']) {
+        const r = isDestructive(c, pr());
+        assert.equal(r.denied, true, c);
+        assert.match(r.reason, /history rewrite/, c);
+      }
+    });
+    test('a remote name that is not a simple token is not accepted as <remote>/<base>', () => {
+      assert.equal(isDestructive('git rebase ../main', pr()).denied, true);
+      assert.equal(isDestructive('git rebase a/b/main', pr()).denied, true);
+    });
   });
 
   test('[pr] `git merge` is denied on the base branch, allowed on a feature branch', () => {
@@ -618,6 +657,14 @@ describe('G3 delivery rules — delivery.mode=pr keeps the agent off the base br
         git('checkout', '-q', '-b', 'feature/y');
         assert.equal(run('git merge origin/main', env).code, 0);
         assert.equal(run('git push', env).code, 0, 'bare push from a feature branch is fine');
+        // G19: the routine rebase-onto-base is allowed here, and only here
+        assert.equal(run('git rebase origin/main', env).code, 0, 'plain rebase onto the base from a feature branch');
+        assert.equal(run('git rebase --continue', env).code, 0);
+        assert.equal(run('git rebase -i origin/main', env).code, 2, 'interactive stays blocked');
+        git('symbolic-ref', 'HEAD', 'refs/heads/main'); // unborn main in this fresh repo
+        const rb = run('git rebase origin/main', env);
+        assert.equal(rb.code, 2, 'rebase while on main is blocked');
+        assert.match(rb.stderr, /while on 'main'/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

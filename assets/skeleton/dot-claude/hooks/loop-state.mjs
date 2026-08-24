@@ -41,6 +41,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { appendEvent, readLedger, replay, rotate, countUnparseableLines } from './ledger.mjs';
+import { usageLine, usageTotals, usageUsd } from './usage.mjs';
+import { prApprovalCached, prCacheLine } from './pr-approval.mjs';
 import {
   STATUSES,
   ACTIVE_STATUSES,
@@ -78,6 +80,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     gate_block_max: 3,
     approval_ttl_hours: 72,
     milestone_iter_soft: 12,
+    pr_check_ttl_sec: 600, // G20: `gh pr view` at most once per TTL while a gate is pending; never per turn
   }),
   session: Object.freeze({
     lease_stale_sec: 900,
@@ -101,7 +104,15 @@ export const DEFAULT_CONFIG = Object.freeze({
   budget: Object.freeze({
     max_dispatches_per_shift: 24,
     max_parallel_subagents: 3,
+    max_tokens_per_shift: 0, // G21: metered input+output+cache tokens per shift; 0 = unlimited
     cost_per_dispatch_usd: Object.freeze({ haiku: 0.05, sonnet: 0.3, opus: 1.5 }),
+    // G21: LIST prices, USD per million tokens, by model tier (cache_write = 1.25× input,
+    // cache_read = 0.1× input). Used only to label metered usage a "list-price estimate".
+    price_per_mtok_usd: Object.freeze({
+      opus: Object.freeze({ input: 5, output: 25, cache_write: 6.25, cache_read: 0.5 }),
+      sonnet: Object.freeze({ input: 3, output: 15, cache_write: 3.75, cache_read: 0.3 }),
+      haiku: Object.freeze({ input: 1, output: 5, cache_write: 1.25, cache_read: 0.1 }),
+    }),
   }),
   // G7: opt-in verify agents. performance-engineer and threat-modeler ship in agents/ but
   // subagent-context.mjs refuses to dispatch them unless listed here.
@@ -128,6 +139,8 @@ function copyConfig(cfg) {
   const out = {};
   for (const sec of CONFIG_SECTIONS) out[sec] = { ...cfg[sec] };
   out.budget.cost_per_dispatch_usd = { ...cfg.budget.cost_per_dispatch_usd };
+  out.budget.price_per_mtok_usd = {};
+  for (const [t, p] of Object.entries(cfg.budget.price_per_mtok_usd || {})) out.budget.price_per_mtok_usd[t] = { ...p };
   out.verify.extra_agents = [...cfg.verify.extra_agents];
   return out;
 }
@@ -164,6 +177,12 @@ export function loadConfig(configPath) {
   const b = parsed.budget && typeof parsed.budget === 'object' ? parsed.budget : {};
   const costs = b.cost_per_dispatch_usd && typeof b.cost_per_dispatch_usd === 'object' ? b.cost_per_dispatch_usd : {};
   for (const tier of MODEL_TIERS) if (Number.isFinite(costs[tier]) && costs[tier] >= 0) cfg.budget.cost_per_dispatch_usd[tier] = costs[tier];
+  const prices = b.price_per_mtok_usd && typeof b.price_per_mtok_usd === 'object' ? b.price_per_mtok_usd : {};
+  for (const tier of MODEL_TIERS) {
+    const p = prices[tier];
+    if (!p || typeof p !== 'object') continue;
+    for (const k of ['input', 'output', 'cache_write', 'cache_read']) if (Number.isFinite(p[k]) && p[k] >= 0) cfg.budget.price_per_mtok_usd[tier][k] = p[k];
+  }
   const v = parsed.verify && typeof parsed.verify === 'object' ? parsed.verify : {};
   cfg.verify.extra_agents = Array.isArray(v.extra_agents) ? v.extra_agents.filter((a) => typeof a === 'string' && AGENT_NAME_RE.test(a)) : [];
   return cfg;
@@ -675,12 +694,19 @@ export function agentModelResolver(agentsDir) {
   };
 }
 
-/** One line: "budget: 3/12 iterations · 5/24 dispatches (2 sonnet · 1 opus) · ~$2.10 est · 600/21600s active · ≤3 parallel". */
+/** One line: "budget: 3/12 iterations · 5/24 dispatches (2 sonnet · 1 opus) · ~$2.10 rough estimate — no transcript · 600/21600s active · ≤3 parallel".
+ * G21: when loop.json budget.usage holds metered tokens the cost becomes
+ * "~$X list-price estimate (N tokens)" — real usage from the transcript, priced at list. */
 export function budgetLine(state, eff, stats) {
   const tiers = MODEL_TIERS.filter((t) => stats.byModel[t] > 0).map((t) => `${stats.byModel[t]} ${t}`).join(' · ');
+  const t = usageTotals(state.budget && state.budget.usage);
+  const maxTok = eff.budget.max_tokens_per_shift || 0;
+  const cost = t.metered
+    ? `~$${usageUsd(t, eff.budget.price_per_mtok_usd).usd.toFixed(2)} list-price estimate (${t.total.all}${maxTok > 0 ? `/${maxTok}` : ''} tokens)`
+    : `~$${stats.est_usd.toFixed(2)} rough estimate — no transcript${maxTok > 0 ? ` (0/${maxTok} tokens)` : ''}`;
   return (
     `budget: ${state.iteration}/${eff.shift.max_iterations} iterations · ${stats.count}/${eff.budget.max_dispatches_per_shift} dispatches` +
-    `${tiers ? ` (${tiers})` : ''} · ~$${stats.est_usd.toFixed(2)} est · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active · ≤${eff.budget.max_parallel_subagents} parallel`
+    `${tiers ? ` (${tiers})` : ''} · ${cost} · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active · ≤${eff.budget.max_parallel_subagents} parallel`
   );
 }
 
@@ -998,7 +1024,7 @@ function writeBackfillHandoff(state, config, paths, now, { kind, endReason, shif
   }
 }
 
-const END_REASONS = ['budget_iterations', 'budget_time', 'run_budget', 'milestone_gate', 'manual', 'crash', 'auto_stale'];
+const END_REASONS = ['budget_iterations', 'budget_time', 'budget_tokens', 'run_budget', 'milestone_gate', 'manual', 'crash', 'auto_stale'];
 
 /** Close the current shift: shift_ended event first, totals folded into
  * run_totals, lease cleared, then rotation check. Returns the closed state
@@ -1107,6 +1133,8 @@ function cmdInit(args, paths, config, now) {
   state = openShift(state, config, paths, now, { operator, mode: 'interactive', implicit: false, budgetOverride: null, verb: 'init' });
   writeState(paths.loopJson, state);
   process.stdout.write(`run ${state.run_id} started · shift ${state.shift_id} opened (operator ${operator}) · loop.json initialized at ${paths.loopJson}\n`);
+  const effInit = effectiveBudget(config, state);
+  process.stdout.write(budgetLine(state, effInit, dispatchStats([], state.shift_id, effInit.budget)) + ' — ceilings: hooks/loop-config.json\n');
   process.exit(0);
 }
 
@@ -1175,6 +1203,13 @@ function cmdEndShift(args, paths, config, now) {
   if (!END_REASONS.includes(reason)) {
     process.stderr.write(`loop-state: unknown end reason "${reason}" (expected: ${END_REASONS.join(' | ')})\n`);
     process.exit(1);
+  }
+  // G20: the shift boundary is one of the two places the PR state is fetched (the other
+  // is a pending gate at Stop) — refresh the cache so the handoff/--status carry it.
+  if (config.delivery.mode === 'pr' && state.milestone_gate === 'pending-approval') {
+    const c = prApprovalCached(state, { now, ttlSec: 0, cwd: paths.projectDir, force: true });
+    state = c.state;
+    process.stdout.write(prCacheLine(state, now) + '\n');
   }
   state = closeShift(state, config, paths, now, reason, { verb: 'end-shift', crashBackfill: false, accumulate: true });
   writeState(paths.loopJson, state);
@@ -1622,6 +1657,11 @@ function cmdStatus(args, paths, config, now) {
   const orphans = listOrphanTmp(scanRoot(paths));
   const unparseable = countUnparseableLines(paths.ledger);
   const dispatches = dispatchStats(openLive ? readLedger(paths.ledger) : [], state.shift_id, eff.budget, agentModelResolver(paths.agentsDir));
+  // G21: metered tokens (budget-stop reads the transcript at each Stop) — null until metered.
+  const ut = usageTotals(state.budget && state.budget.usage);
+  const usageJson = ut.metered
+    ? { ...ut.total, by_model: ut.by_model, ceiling: eff.budget.max_tokens_per_shift || 0, est_usd: usageUsd(ut, eff.budget.price_per_mtok_usd).usd, est_kind: 'list-price estimate', partial: !!(state.budget.usage && state.budget.usage.partial) }
+    : null;
 
   const json = {
     run: {
@@ -1641,11 +1681,13 @@ function cmdStatus(args, paths, config, now) {
       iteration: state.iteration,
       active_seconds: state.active_seconds,
       budget: { ...eff.shift },
-      dispatches: { used: dispatches.count, ceiling: eff.budget.max_dispatches_per_shift, by_model: dispatches.byModel, est_usd: dispatches.est_usd, max_parallel: eff.budget.max_parallel_subagents },
+      dispatches: { used: dispatches.count, ceiling: eff.budget.max_dispatches_per_shift, by_model: dispatches.byModel, est_usd: dispatches.est_usd, est_kind: 'rough estimate — no transcript', max_parallel: eff.budget.max_parallel_subagents },
+      usage: usageJson,
       winddown_posted: state.winddown_posted === true,
       gate_winddown_posted: state.gate_winddown_posted === true,
     },
     gate: state.milestone_gate,
+    pr_approval_cache: state.pr_approval_cache || null,
     approval_token: token
       ? { operator: token.operator, granted_at: token.granted_at, expires_at: token.expires_at, expired: isTokenExpired(token, now) }
       : null,
@@ -1676,7 +1718,11 @@ function cmdStatus(args, paths, config, now) {
         ? `shift ${state.shift_id} (${state.operator || 'unknown'}, ${state.mode}${state.branch ? `, branch ${state.branch}` : ''}) · open · iter ${state.iteration}/${eff.shift.max_iterations} · ${state.active_seconds}/${eff.shift.max_wall_clock_sec}s active`
         : `shift: none open${state.shift_id ? ` (last: ${state.shift_id})` : ''} — session-boot or --start-shift opens one`,
       ...(openLive ? [budgetLine(state, eff, dispatches)] : []),
+      ...(openLive
+        ? [usageLine(state.budget && state.budget.usage, eff.budget.price_per_mtok_usd, eff.budget.max_tokens_per_shift) || 'usage: not metered yet (budget-stop reads the transcript at each Stop) — the cost above is a dispatch-count rough estimate']
+        : []),
       `gate: ${state.milestone_gate} · token: ${tokenText}`,
+      ...(config.delivery.mode === 'pr' ? [prCacheLine(state, now)] : []),
       `tasks: ${openTasks.length} open · active: ${active ? `${active.id} (${active.status}) — next: ${active.next_step}` : '(none)'}`,
       `handoff: ${json.handoff ? `${json.handoff.shift} · ${json.handoff.kind}${json.handoff.thin ? ' (thin — not authored)' : ''} · ${json.handoff.written}` : '(none yet)'} · path ${handoffMd}`,
       `doctor: ${orphans.length} orphan tmp · ${unparseable} unparseable ledger line(s)`,

@@ -1,0 +1,24 @@
+# Loopwright `--profile lite` manifest — the files an existing repo gets by default
+# (`new-harness.sh --merge`, `/loopwright:adopt`). One skeleton-relative path per line;
+# blank lines and `#` comments ignored. selftest.sh asserts every entry exists in the skeleton.
+# Rule: everything here works with ONLY these files present — no loop.json, ledger, journals.
+# Opt back in with --with journal,loop,githooks,ci or --profile full.
+settings.json
+hooks/guard.mjs
+hooks/guard-rules.json
+hooks/secret-scan.mjs
+hooks/secret-patterns.txt
+hooks/secret-allowlist.txt
+hooks/loop-config.json
+hooks/flaky-tests.txt
+hooks/flaky.mjs
+hooks/tasks.mjs
+githooks/pre-commit
+commands/quick.md
+agents/reviewer.md
+agents/test-engineer.md
+scripts/run-tests.sh
+scripts/check.sh
+scripts/detect-commands.sh
+semgrep.yml
+scripts/base-ref.sh

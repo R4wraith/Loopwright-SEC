@@ -48,9 +48,14 @@ claude          # Shift+Tab to "auto" for hands-off runs
 **Existing repo?** `/loopwright:adopt` instead of `new`: no keystone interview, no language stop.
 It runs `scripts/new-harness.sh <repo> --merge` — additive: your `settings.json` hooks/allow are kept
 (ours appended, deny unioned), your commands/agents are never overwritten (ours land as
-`loopwright-<name>.md` on collision), and a ≤12-line `## Loopwright loop` section is appended to your
-root `CLAUDE.md` instead of a second constitution — then seeds `CODEMAP.md` from the code tree,
-`GOAL.md` as "backlog items X..Y merged with CI green", and `STATE.md` at `M-adopt`.
+`loopwright-<name>.md` on collision), and a short `## Loopwright` section is appended to your
+root `CLAUDE.md` instead of a second constitution. **`--merge` installs the `lite` profile by default**
+(`assets/skeleton/profiles/lite.txt`): guard + secret-scan hooks, a pre-commit secret gate (never wired
+for you), `/quick`, `reviewer` + `test-engineer`, configurable `check.sh`/`run-tests.sh`, flaky quarantine
+— ~19 files, nothing under `.github/`, no root `.gitignore` edit, no journals or loop. Opt in with
+`--with journal,loop,githooks,ci` (or `--profile full`, the greenfield default); `--dry-run` prints the
+exact plan and writes nothing. With the loop installed, adopt then seeds `CODEMAP.md` from the code
+tree, `GOAL.md` as "backlog items X..Y merged with CI green", and `STATE.md` at `M-adopt`.
 
 Already have an `idea.md`, or just want to describe the project? `/loopwright:new` runs its own
 shorter interview and scaffolds directly. To bring an existing harness up to the current
@@ -78,7 +83,7 @@ your-project/.claude/
 ├── ledger/events.jsonl  append-only event-sourced run history (truth for what happened);
 │                        loop.json is a disposable cache rehydrated from it
 ├── manifests/           per-subagent curated read-lists, prepended to every Task dispatch
-├── commands/            /start /goal /loop /status /shift /handoff /routine /dream
+├── commands/            /start /quick /goal /loop /status /shift /handoff /routine /dream
 │                        (in a repo that already had one of these names, ours is loopwright-<name>)
 ├── agents/              reviewer · test-engineer · integrator · release-manager ·
 │                        appsec-reviewer (T3) · opt-in performance-engineer / threat-modeler (the security
@@ -126,15 +131,29 @@ this exact tree on 2026-08-24 (Node 22). Its output, verbatim:
 
 ```
 == 1. hook tests
-# tests 617
-# pass 617
+# tests 662
+# pass 662
 # fail 0
 == 2. skeleton CLAUDE.md line count
 CLAUDE.md: 53 lines
 == 3. no {{placeholders}} outside the skeleton
 none
-== 4. --merge keeps everything of the user's
+== 4. --merge --profile full keeps everything of the user's
 merge: user hook/command/agent/CLAUDE.md all preserved; harness added; idempotent
+== 5. --merge default = lite profile
+lite: 20 files, hooks wired: guard.mjs + secret-scan.mjs; nothing outside .claude/ but the CLAUDE.md section; check/tests/guard/pre-commit green
+lite: commands.test honored without loop.json
+== 6. --dry-run writes nothing
+dry-run: plan printed (lite + full); working tree untouched
+== 7. fresh install = full skeleton; --with loop upgrades lite additively
+fresh: byte-identical to the skeleton; --with loop: loop runtime + hooks added, githooks/.github untouched, .gitignore appended
+== 8. standalone: scripts + git hooks degrade with SKIP, never fail; briefs carry the rule
+standalone: check/check-gate/pr-evidence/pre-commit/pre-push/run-tests all SKIP + exit 0; pattern file still fail-closed; 7 briefs carry the rule
+== 9. G19: base branch detected + honored; plain rebase allowed; CI findings gate scoped to the branch
+g19: base=master detected + honored (check/run-tests/guard/base-ref override); rebase onto base allowed, -i / non-base / on-base blocked; CI gate warn by default, block scoped to this branch's rows
+== 10. G20/G21: commands <= 6KB; gh is spawned only from pr-approval.mjs; Stop hook meters usage
+commands: all <= 6KB
+gh: only pr-approval.mjs · usage metering: wired
 == selftest OK
 ```
 
@@ -142,11 +161,45 @@ merge: user hook/command/agent/CLAUDE.md all preserved; harness added; idempoten
   mode is unreliable on some Node builds) and fails on any non-zero `# fail`.
 - Step 4 builds a temp repo that already has `.claude/settings.json` (a custom PreToolUse and
   PostToolUse hook, an `allow` entry, an unknown key), a custom `commands/status.md`, a custom
-  `agents/reviewer.md`, and a root `CLAUDE.md`; runs `new-harness.sh --merge` twice; and asserts the
-  user's hooks are still first, `allow` and the unknown key survive, `deny` is unioned without
+  `agents/reviewer.md`, and a root `CLAUDE.md`; runs `new-harness.sh --merge --profile full` twice; and
+  asserts the user's hooks are still first, `allow` and the unknown key survive, `deny` is unioned without
   duplicates, the user's command/agent are byte-identical with ours beside them as
   `loopwright-status.md` / `loopwright-reviewer.md`, no `.claude/CLAUDE.md` was written, the appended
   section is ≤12 lines and present exactly once.
+- Step 5 builds a brownfield repo (a `.env`, a fixture with an AWS-shaped key, a secret-shaped
+  `config.py`, its own `.gitignore`, `.github/workflows/ci.yml` and root `CLAUDE.md`), runs plain
+  `new-harness.sh --merge`, and asserts the `.claude/` tree equals `assets/skeleton/profiles/lite.txt`
+  (+ README) exactly, `settings.json` wires only `guard.mjs` + `secret-scan.mjs` with the deny list,
+  `git status` shows only `CLAUDE.md` + `.claude/`, `.gitignore`/`.github/`/`core.hooksPath` are untouched,
+  and — with only lite files present — `check.sh --fast`, `run-tests.sh --changed`, `guard --selftest`,
+  the pre-commit gate and the push-to-main block all behave; `flaky.mjs` says `not recorded` without `FINDINGS.md`;
+  a `commands.test` set in `loop-config.json` is what `run-tests.sh` runs, still with no `loop.json`.
+- Step 6 asserts `--dry-run` (lite and full) prints the plan — wired hooks and every path outside `.claude/` —
+  and leaves the working tree clean.
+- Step 7 asserts a fresh install is byte-identical to the skeleton (incl. verbatim `settings.json`, the CI
+  workflow and root `.gitignore` lines) and that `--merge --with loop` on the lite repo adds the loop runtime
+  and its hooks, appends (not replaces) the root `.gitignore`, and leaves `githooks/pre-push` and `.github/` alone.
+- Step 8 (standalone, checklist #22) builds a repo whose `.claude/` has only `scripts/`, `githooks/` and
+  `hooks/secret-patterns.txt` — no `loop.json`, `loop-config.json`, `secret-scan.mjs`, `flaky.mjs`, ledger or
+  `FINDINGS.md` — and asserts `check.sh --fast`, `check-gate.sh`, `pr-evidence.sh --print`, `pre-commit`,
+  `pre-push` and `run-tests.sh --changed` each exit 0 with an explicit `SKIP:` line (and `run-tests.sh` still
+  runs the `test-cmd` hatch), that `pre-commit` still blocks without `secret-patterns.txt`, and that every
+  `agents/*.md` carries exactly one ≤4-line `**Standalone rule**` block (canonical text:
+  `references/agent-roster.md`).
+- Step 10 (checklist #14/#25) asserts every `commands/*.md` is ≤ 6KB, that `gh pr view` is spawned from
+  `hooks/pr-approval.mjs` only (budget-stop consults it solely while a milestone gate is pending, cached in
+  `loop.json` for `milestone.pr_check_ttl_sec`; `--end-shift` refreshes once; an ordinary Stop makes no
+  network call — pinned by `budget-stop.test.mjs` with a counting fake `gh`), and that the Stop hook reads
+  `transcript_path` into `loop.json` `budget.usage` with `budget.max_tokens_per_shift` as a ceiling
+  (`usage.test.mjs` meters a fixture transcript; `--status` labels the figure "list-price estimate" or
+  "rough estimate — no transcript").
+- Step 9 (checklist #23/#24) clones a bare repo whose default branch is `master`, runs a fresh install, and asserts
+  `delivery.base=master` was written, `base-ref.sh --name` says `master` (`$LOOPWRIGHT_BASE_BRANCH` overrides), `check.sh
+  --print-changed` lists every commit since the merge-base with `master` (not `HEAD~1`), the guard passes a plain
+  `git rebase origin/master` / `--continue` on a feature branch and blocks `-i`, `origin/main`, `push origin master`, and any
+  rebase while on `master`; a real `git rebase origin/master` runs; and with an open `high` row committed on `master` plus one
+  on the branch, `check-gate.sh --ci` exits 0 with `::warning` annotations by default, `LOOPWRIGHT_CI_GATE=block` fails only
+  on the branch's row and passes once that row is resolved, while the local (non-`--ci`) gate still fails.
 - `claude plugin validate .` passes (manifest at `.claude-plugin/`).
 - `--backup` / `--force` semantics (move aside; copy fresh; `--force` restores `ledger/` + the
   unstamped journal `.md`) are as the script header states; they are not exercised by `selftest.sh`.
@@ -183,7 +236,7 @@ loopwright/
 │   ├── skeleton/dot-claude/   the deployable harness (copied + tailored per project)
 │   └── skeleton/ci/       the headless PR gate workflow
 ├── scripts/
-│   ├── new-harness.sh     copies (or --merge: merges) the skeleton into a target project
+│   ├── new-harness.sh     installs a profile (lite | full, --with opt-ins, --dry-run) into a target project
 │   ├── merge-settings.mjs the settings.json deep-merge --merge uses
 │   └── selftest.sh        reproduces the "Verified" section above
 └── CHANGELOG.md

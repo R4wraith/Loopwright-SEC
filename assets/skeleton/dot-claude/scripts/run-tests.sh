@@ -2,7 +2,9 @@
 # Run the project's test suite. Default: full suite.
 # --changed[=<base>] | --base <ref>: per-slice fast path (verify tiers T0-T2; the full,
 #   unscoped run is reserved for milestone T3 — tiers defined in .claude/commands/loop.md
-#   step 5). Base defaults to merge-base with origin/main|main, falling back to HEAD~1.
+#   step 5). Base defaults to the merge-base with the base branch
+#   (scripts/base-ref.sh: delivery.base in loop-config.json, else origin/HEAD, else main; HEAD~1 only
+#   with a printed reason).
 #
 # Commands (G8): .claude/hooks/loop-config.json `commands.test` / `commands.test_changed`
 # win when set (`scripts/detect-commands.sh --write` fills them at install). `{base}` in
@@ -13,6 +15,9 @@
 # auto mode: --changed gates per TOOLCHAIN — a toolchain none of whose files changed is
 # skipped, one that did runs its FULL suite (only Go and a configured test_changed are
 # truly scoped).
+#
+# Standalone (G18): an absent loop-config.json / node / flaky.mjs prints one `SKIP:` line and
+# the run continues; only a red suite (or no runnable stack at all) fails.
 #
 # Escape hatch: an executable .claude/scripts/test-cmd counts as a matched stack and is run
 # as the test runner; in --changed mode it receives `--changed <base>`.
@@ -45,15 +50,26 @@ done
 
 # Configured commands (empty when node or the config is absent — auto-detect then).
 cfg_test=""; cfg_changed=""
-if command -v node >/dev/null 2>&1 && [ -f .claude/hooks/loop-config.json ]; then
+if ! command -v node >/dev/null 2>&1; then
+  echo "SKIP: node not installed — commands.* in loop-config.json ignored, flaky quarantine off"
+elif [ ! -f .claude/hooks/loop-config.json ]; then
+  echo "SKIP: .claude/hooks/loop-config.json absent — auto-detecting the test command"
+else
   cfg_test="$(node -e 'try{const c=JSON.parse(require("fs").readFileSync(".claude/hooks/loop-config.json","utf8")).commands||{};process.stdout.write(String(c.test||""))}catch{}' 2>/dev/null)"
   cfg_changed="$(node -e 'try{const c=JSON.parse(require("fs").readFileSync(".claude/hooks/loop-config.json","utf8")).commands||{};process.stdout.write(String(c.test_changed||""))}catch{}' 2>/dev/null)"
 fi
 
+# G19: the base branch comes from scripts/base-ref.sh (delivery.base / origin/HEAD), never a
+# hardcoded origin/main; its HEAD~1 fallback prints the reason on stderr.
+resolve_base() {
+  if [ -f .claude/scripts/base-ref.sh ]; then bash .claude/scripts/base-ref.sh; return 0; fi
+  echo "SKIP: .claude/scripts/base-ref.sh absent — base = origin/main|main, else HEAD~1" >&2
+  git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || echo ""
+}
 changed_files=""
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
   if [ -z "$base" ]; then
-    base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || echo "")"
+    base="$(resolve_base)"
   fi
   if [ "$mode" = "changed" ]; then
     changed_files="$(
@@ -127,7 +143,10 @@ run_suite() {
 
 quarantine=".claude/hooks/flaky-tests.txt"
 has_quarantine=0
-[ -f "$quarantine" ] && grep -qvE '^\s*(#|$)' "$quarantine" && command -v node >/dev/null 2>&1 && [ -f .claude/hooks/flaky.mjs ] && has_quarantine=1
+if [ -f "$quarantine" ] && grep -qvE '^\s*(#|$)' "$quarantine"; then
+  if command -v node >/dev/null 2>&1 && [ -f .claude/hooks/flaky.mjs ]; then has_quarantine=1
+  else echo "SKIP: flaky quarantine listed in $quarantine but node/hooks/flaky.mjs absent — no retry"; fi
+fi
 
 out="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/run-tests.$$")"
 trap 'rm -f "$out"' EXIT

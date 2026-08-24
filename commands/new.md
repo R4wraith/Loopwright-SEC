@@ -69,7 +69,7 @@ major component from Step 1, each with a matching `manifests/<name>.jsonl` conte
    memory docs, agents/, commands/, hooks/, manifests/, ledger/, scripts/, githooks/ — so the copy
    always tracks the real skeleton. It refuses to overwrite a non-empty existing `.claude/` by
    default. **If the target already has code, stop — that is `/loopwright:adopt`**, which runs the
-   script with `--merge` (additive; keeps every existing setting/command/agent and the root
+   script with `--merge` (additive, lite profile by default — `--with loop,ci` or `--profile full` for the whole tree, `--dry-run` for the plan; keeps every existing setting/command/agent and the root
    `CLAUDE.md`). `--backup` / `--force` are for replacing a previous Loopwright install only.)
 2. Fill every `{{PLACEHOLDER}}` in `CLAUDE.md`, `DESIGN.md`, `GOAL.md`, `STATE.md`, `PROGRESS.md`,
    `DECISIONS.md`, `LEARNINGS.md`, `CODEMAP.md`, `TASKS.md`, `README.md` using Steps 1–3

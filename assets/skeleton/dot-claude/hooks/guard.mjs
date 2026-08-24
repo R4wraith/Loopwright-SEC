@@ -357,7 +357,7 @@ function checkGit(stage) {
       return 'git push --force / +refspec (history rewrite)';
     }
   }
-  if (sub === 'rebase') return 'git rebase (history rewrite)';
+  // rebase: decided by checkRebase (needs the base branch + current branch from ctx).
   if (sub === 'reset' && gargs.includes('--hard')) return 'git reset --hard (destructive)';
   if (sub === 'filter-branch' || sub === 'filter-repo') return `git ${sub} (history rewrite)`;
   if (sub === 'reflog' && gargs.includes('expire')) return 'git reflog expire (history rewrite)';
@@ -480,6 +480,55 @@ function checkDelivery(stage, ctx) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// G19 rebase rule — active in BOTH delivery modes (base = delivery.base, default main).
+// The routine "rebase my feature branch onto the base" is allowed; everything that rewrites
+// history beyond that stays blocked:
+//   allow  git rebase <base> | origin/<base> | <remote>/<base> | refs/remotes/<remote>/<base>
+//          git rebase --continue | --abort | --skip | --quit      (finishing one already started)
+//          with only these flags: -q --quiet --autostash --no-autostash --no-verify --rerere-autoupdate
+//   deny   -i/--interactive, --onto, --root, -x/--exec, --autosquash, -f/--force-rebase,
+//          --no-ff, --rebase-merges/-r, any other flag, a bare `git rebase` (upstream is whatever
+//          is configured), an upstream that is not the base, a second positional (<branch>),
+//          the current branch IS the base (that rewrites the base), an unresolvable branch,
+//          and no ctx at all (fail-closed — the hook always passes one; --selftest's
+//          DESTRUCTIVE_VECTORS run without it).
+// ---------------------------------------------------------------------------
+const REBASE_SAFE_FLAGS = new Set(['-q', '--quiet', '--autostash', '--no-autostash', '--no-verify', '--rerere-autoupdate']);
+const REBASE_RESUME = new Set(['--continue', '--abort', '--skip', '--quit']);
+
+function isBaseRef(ref, base) {
+  if (ref === base) return true;
+  const s = ref.startsWith('refs/remotes/') ? ref.slice('refs/remotes/'.length) : ref;
+  const slash = s.indexOf('/');
+  return slash > 0 && /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(s.slice(0, slash)) && s.slice(slash + 1) === base;
+}
+
+function checkRebase(stage, ctx) {
+  const { name, args } = stageCmd(stage);
+  if (name !== 'git') return null;
+  const gargs = args.slice(skipGitGlobalOptions(args));
+  if (gargs[0] !== 'rebase') return null;
+  if (!ctx) return 'git rebase (history rewrite — no branch context)';
+  const base = (ctx.delivery && ctx.delivery.base) || 'main';
+  const rest = gargs.slice(1);
+  if (rest.length === 1 && REBASE_RESUME.has(rest[0])) return null;
+  const positional = [];
+  for (const a of rest) {
+    if (a.startsWith('-')) {
+      if (REBASE_SAFE_FLAGS.has(a)) continue;
+      return `git rebase ${a} (history rewrite — only a plain, non-interactive 'git rebase ${base}' / 'origin/${base}' / --continue|--abort|--skip is allowed)`;
+    }
+    positional.push(a);
+  }
+  if (positional.length !== 1) return `git rebase without a single upstream (history rewrite — use 'git rebase origin/${base}')`;
+  if (!isBaseRef(positional[0], base)) return `git rebase ${positional[0]} (history rewrite — rebase only onto the base branch '${base}')`;
+  const cur = ctx.branch ? ctx.branch() : null;
+  if (cur === base) return `git rebase while on '${base}' (rewrites the base branch — rebase a feature branch onto it instead)`;
+  if (!cur) return `git rebase with an unresolvable current branch (refusing in case it is '${base}')`;
+  return null;
+}
+
 const STAGE_CHECKS = [checkRm, checkFind, checkShred, checkMkfs, checkDd, checkDevRedirect, checkGit];
 
 /** Returns { denied: boolean, reason?: string } — never throws.
@@ -495,6 +544,8 @@ export function isDestructive(cmd, ctx = null) {
       const r = fn(stage);
       if (r) return { denied: true, reason: r };
     }
+    const rb = checkRebase(stage, ctx);
+    if (rb) return { denied: true, reason: rb };
     const dr = checkDelivery(stage, ctx);
     if (dr) return { denied: true, reason: dr };
   }
@@ -903,6 +954,22 @@ export const DELIVERY_DENY_VECTORS = [
   'echo ok && git push origin main',
   'gh pr merge 12',
   'gh pr merge --squash --auto',
+  // G19: rebase forms that still rewrite history / touch the base
+  'git rebase -i origin/main',
+  'git rebase --interactive main',
+  'git rebase --onto main feature/a feature/x',
+  'git rebase --exec "make test" origin/main',
+  'git rebase -x "make test" origin/main',
+  'git rebase --root',
+  'git rebase --autosquash origin/main',
+  'git rebase -f origin/main',
+  'git rebase --force-rebase origin/main',
+  'git rebase --no-ff origin/main',
+  'git rebase HEAD~5',
+  'git rebase origin/develop',
+  'git rebase main feature/y',
+  'git rebase',
+  'git -c x.y=z rebase -i HEAD~3',
 ];
 export const DELIVERY_ALLOW_VECTORS = [
   'git push',
@@ -911,6 +978,17 @@ export const DELIVERY_ALLOW_VECTORS = [
   'git push origin HEAD',
   'git push origin HEAD:feature/x',
   'git merge origin/main',
+  // G19: the routine rebase-onto-base, non-interactive, on a feature branch
+  'git rebase main',
+  'git rebase origin/main',
+  'git rebase refs/remotes/origin/main',
+  'git rebase --autostash origin/main',
+  'git rebase -q origin/main',
+  'git rebase --continue',
+  'git rebase --abort',
+  'git rebase --skip',
+  'git fetch origin && git rebase origin/main',
+  'git -c x.y=z rebase origin/main',
   'git fetch origin main',
   'git pull origin main',
   'git checkout main',

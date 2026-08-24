@@ -881,3 +881,196 @@ test('[trunk] delivery.mode=trunk never consults gh: an approved PR does not cle
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// G20: no network per turn — gh is consulted only at a pending gate, cached by TTL
+// ---------------------------------------------------------------------------
+
+/** A fake gh that leaves a marker file every time it is invoked (spawn counter). */
+const COUNTING_GH = `
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.FAKE_GH_MARKER, 'call\\n');
+process.stdout.write(process.env.FAKE_GH_JSON || '');
+`;
+
+function countingGh(dir, json) {
+  const script = path.join(dir, 'counting-gh.mjs');
+  writeFileSync(script, COUNTING_GH, 'utf8');
+  const marker = path.join(dir, 'gh-calls.txt');
+  return { env: { LOOPWRIGHT_GH_BIN: JSON.stringify([process.execPath, script]), FAKE_GH_JSON: JSON.stringify(json), FAKE_GH_MARKER: marker }, marker };
+}
+
+function ghCalls(marker) {
+  try {
+    return readFileSync(marker, 'utf8').split('\n').filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+test('[pr] an ordinary Stop (gate clear) never spawns gh — zero network calls per turn (#25)', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { env, marker } = countingGh(dir, APPROVED);
+    const { status, stdout } = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'clear', milestone_ticked_count: 0 }),
+      stateMd: '# STATE\n',
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: env,
+    });
+    assert.equal(status, 0);
+    assert.ok(!stdout.includes('"decision":"block"'));
+    assert.equal(ghCalls(marker), 0, 'gh must not run on an ordinary Stop');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] pending gate: gh runs once, the result is cached in loop.json with a timestamp, and the next Stop inside the TTL uses the cache', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const notYet = { ...APPROVED, reviewDecision: 'REVIEW_REQUIRED', reviews: [] };
+    const { env, marker } = countingGh(dir, notYet);
+    const first = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0 }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: env,
+    });
+    assert.equal(JSON.parse(first.stdout).decision, 'block');
+    assert.equal(ghCalls(marker), 1);
+    const cache = first.finalState.pr_approval_cache;
+    assert.ok(cache && Number.isFinite(cache.checked_at) && cache.checked_at >= now, 'cache carries a timestamp');
+    assert.equal(cache.approved, false);
+    assert.equal(cache.decision, 'REVIEW_REQUIRED');
+    // Second Stop, same TTL window: served from cache — even though gh would now say APPROVED.
+    const second = runHook(dir, { stateMd: TICKED_MD, extraEnv: { ...env, FAKE_GH_JSON: JSON.stringify(APPROVED) } });
+    assert.equal(JSON.parse(second.stdout).decision, 'block');
+    assert.match(second.stderr, /PR approval served from cache/);
+    assert.equal(ghCalls(marker), 1, 'no second gh spawn inside the TTL');
+    // Expire the cache (ttl 0 via config) — the next Stop re-checks and the approval clears the gate.
+    const third = runHook(dir, { stateMd: TICKED_MD, config: { delivery: { mode: 'pr' }, milestone: { pr_check_ttl_sec: 0 } }, extraEnv: { ...env, FAKE_GH_JSON: JSON.stringify(APPROVED) } });
+    assert.ok(!third.stdout.includes('"decision":"block"'), `expected allow, got: ${third.stdout}`);
+    assert.equal(ghCalls(marker), 2);
+    assert.equal(third.finalState.milestone_gate, 'clear');
+    assert.equal(third.finalState.pr_approval_cache.approved, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[pr] a fresh cached APPROVED clears a pending gate with no gh spawn; --approve remains the offline path with gh off', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const { env, marker } = countingGh(dir, { ...APPROVED, reviewDecision: 'REVIEW_REQUIRED' });
+    const cached = { checked_at: now - 5, approved: true, login: 'alice', head: 'cafef00d01', number: 7, url: 'https://example.invalid/pr/7', decision: 'APPROVED' };
+    const r = runHook(dir, {
+      loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0, pr_approval_cache: cached }),
+      stateMd: TICKED_MD,
+      config: { delivery: { mode: 'pr' } },
+      extraEnv: env,
+    });
+    assert.ok(!r.stdout.includes('"decision":"block"'), r.stdout);
+    assert.equal(ghCalls(marker), 0);
+    assert.match(r.stderr, /approved by github:alice: PR #7 @ cafef00d01/);
+    assert.equal(r.finalState.pr_approval_head, 'cafef00d01');
+    // Offline path: gh off, local token — still clears.
+    const dir2 = tmpDir();
+    try {
+      const tok = { value: 'approve-x', operator: 'ofek', granted_at: new Date(now * 1000).toISOString(), expires_at: null };
+      const o = runHook(dir2, {
+        loopJson: baseState(now, { milestone_gate: 'pending-approval', milestone_ticked_count: 0, approval_token: tok }),
+        stateMd: TICKED_MD,
+        config: { delivery: { mode: 'pr' } },
+      });
+      assert.ok(!o.stdout.includes('"decision":"block"'), o.stdout);
+      assert.match(o.stderr, /approved by ofek/);
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G21: real metering from transcript_path + budget.max_tokens_per_shift
+// ---------------------------------------------------------------------------
+
+function assistantLine(id, model, usage) {
+  return JSON.stringify({ type: 'assistant', message: { id, model, role: 'assistant', usage, content: [] } }) + '\n';
+}
+
+test('[usage] Stop meters transcript_path into loop.json budget.usage (per model, incremental across Stops); no transcript => stderr + dispatch fallback', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const tp = path.join(dir, 'transcript.jsonl');
+    writeFileSync(
+      tp,
+      assistantLine('m1', 'claude-sonnet-4-6', { input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000 }) +
+        assistantLine('m1', 'claude-sonnet-4-6', { input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000 }),
+      'utf8',
+    );
+    const first = runHook(dir, { loopJson: baseState(now), stateMd: '# STATE\n', stdin: JSON.stringify({ session_id: 'sess-A', transcript_path: tp }) });
+    assert.equal(first.status, 0);
+    const u = first.finalState.budget.usage;
+    assert.deepEqual(u.sessions['sess-A'].by_model['claude-sonnet-4-6'], { input: 100, output: 50, cache_write: 0, cache_read: 1000, requests: 1 });
+    assert.ok(first.finalState.budget.max_iterations, 'the shift-start budget snapshot survives next to usage');
+    writeFileSync(tp, readFileSync(tp, 'utf8') + assistantLine('m2', 'claude-opus-4-6', { input_tokens: 10, output_tokens: 20 }), 'utf8');
+    const second = runHook(dir, { stateMd: '# STATE\n', stdin: JSON.stringify({ session_id: 'sess-A', transcript_path: tp }) });
+    const u2 = second.finalState.budget.usage;
+    assert.equal(u2.sessions['sess-A'].by_model['claude-sonnet-4-6'].requests, 1, 'not re-counted');
+    assert.equal(u2.sessions['sess-A'].by_model['claude-opus-4-6'].output, 20);
+    // No transcript in the payload: nothing metered, stop still allowed.
+    const third = runHook(dir, { stateMd: '# STATE\n', stdin: JSON.stringify({ session_id: 'sess-A' }) });
+    assert.equal(third.status, 0);
+    assert.match(third.stderr, /usage not metered \(no transcript_path in payload\)/);
+    assert.equal(third.finalState.budget.usage.sessions['sess-A'].by_model['claude-opus-4-6'].output, 20, 'previous metering kept');
+    // Unreadable transcript: fail-open.
+    const fourth = runHook(dir, { stateMd: '# STATE\n', stdin: JSON.stringify({ session_id: 'sess-A', transcript_path: path.join(dir, 'gone.jsonl') }) });
+    assert.equal(fourth.status, 0);
+    assert.ok(!fourth.stdout.includes('"decision":"block"'));
+    assert.match(fourth.stderr, /transcript unreadable/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[usage] budget.max_tokens_per_shift: metered tokens at/over the ceiling block ONCE with "budget exhausted: N/M tokens" + --reason budget_tokens, then allow (one-shot)', () => {
+  const dir = tmpDir();
+  try {
+    const now = nowSec();
+    const tp = path.join(dir, 'transcript.jsonl');
+    writeFileSync(tp, assistantLine('m1', 'claude-sonnet-4-6', { input_tokens: 600, output_tokens: 400, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }), 'utf8');
+    const first = runHook(dir, {
+      loopJson: baseState(now),
+      stateMd: '# STATE\n',
+      config: { budget: { max_tokens_per_shift: 1000 } },
+      stdin: JSON.stringify({ session_id: 'sess-A', transcript_path: tp }),
+    });
+    const parsed = JSON.parse(first.stdout);
+    assert.equal(parsed.decision, 'block');
+    assert.match(parsed.reason, /budget exhausted: 1000\/1000 tokens/);
+    assert.match(parsed.reason, /--end-shift --reason budget_tokens/);
+    assert.equal(first.finalState.winddown_posted, true);
+    const wd = eventsOf(first.ledgerFile, 'winddown_posted');
+    assert.equal(wd.length, 1);
+    assert.equal(wd[0].data.reason, '1000/1000 tokens');
+    const second = runHook(dir, { stateMd: '# STATE\n', stdin: JSON.stringify({ session_id: 'sess-A', transcript_path: tp, stop_hook_active: true }) });
+    assert.ok(!second.stdout.includes('"decision":"block"'), 'one-shot: the re-invocation is allowed');
+    // Under the ceiling (0 = unlimited) the same transcript never blocks.
+    const dir2 = tmpDir();
+    try {
+      const r = runHook(dir2, { loopJson: baseState(now), stateMd: '# STATE\n', config: { budget: { max_tokens_per_shift: 0 } }, stdin: JSON.stringify({ session_id: 'x', transcript_path: tp }) });
+      assert.ok(!r.stdout.includes('"decision":"block"'));
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
