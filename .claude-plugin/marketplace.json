@@ -9,7 +9,7 @@
       "name": "loopwright",
       "source": ".",
       "description": "Scaffold a drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state.",
-      "version": "3.2.0"
+      "version": "3.3.0"
     }
   ]
 }

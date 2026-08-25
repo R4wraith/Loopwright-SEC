@@ -17,7 +17,10 @@ table below maps the two.
 | 2.0 | 2.0.0 | Journal ledger (GOAL/STATE/PROGRESS/DECISIONS/FINDINGS/LEARNINGS/CODEMAP/PERF) + the three constitution pillars (assumption policy, security-by-design, proactive posture) + the `Harness-Version` stamp itself. |
 | 3.0 | 3.0.0 | Event-sourced run ledger (`ledger/events.jsonl`) + operator **shifts** with `HANDOFF.md` continuity + the `WORKFLOW.md` run→shift→iteration→slice mechanism with the every-turn `workflow-state` injector + the `TASKS.md` work-axis + curated `manifests/` subagent context + the verified-tree commit gate + the shift/run budget model. Adds hooks `ledger.mjs` / `tasks.mjs` / `workflow-state.mjs` / `subagent-context.mjs`; adds the `/shift`, `/handoff`, `/routine` commands. |
 
-## [Unreleased]
+## [3.3.0] — 2026-08-25
+
+Existing-repo adoption (Path B), install profiles, and standalone degradation.
+**Harness-Version stays `3.0`.**
 
 ### Added
 - **Path B — existing repos.** `/loopwright:adopt` (`commands/adopt.md`): no keystone/D2 interview,
@@ -48,10 +51,18 @@ table below maps the two.
 - Skeleton `CLAUDE.md`: `{{GIT_CONVENTIONS}}` replaces the hard-coded commit/tag/merge style; the D2
   "confirm language" stop applies to greenfield only (`/start`, `STATE.md`, `DECISIONS.md`); principle
   rationale moved to `references/blueprint.md`.
+- Repository moved to [`R4wraith/Loopwright-SEC`](https://github.com/R4wraith/Loopwright-SEC);
+  `plugin.json` `homepage`/`repository` and every install command in the README now point there.
+- README redesigned: hero + badges, requirements block, three explicit install paths with a
+  post-install verification step, a lite-vs-full profile table, a command reference, a mermaid
+  diagram of the loop, and the dense verification detail folded into `<details>`.
 
 ### Fixed
 - README test count (claimed 386; 617 run), `guard.mjs` header cited a design doc not in the repo,
   `commands/new.md` cited a "design spec §7" that does not ship.
+- `scripts/selftest.sh` step 1 pinned `--test-reporter=tap`: Node's default reporter changed
+  to `spec` in a later major, which emptied the `^# fail 0$` grep and reported a fully green
+  662-test run as `FAIL: hook tests failed`.
 
 ## [3.2.0] — 2026-08-24
 

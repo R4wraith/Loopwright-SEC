@@ -25,7 +25,9 @@ cd "$here"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== 1. hook tests"
-out="$(node --test assets/skeleton/dot-claude/hooks/*.test.mjs 2>&1 | grep -E '^# (tests|pass|fail) ' || true)"
+# --test-reporter=tap is pinned: Node's default reporter changed to spec (# -> i) in later
+# majors, which silently emptied this grep and turned a green run into "FAIL: hook tests failed".
+out="$(node --test --test-reporter=tap assets/skeleton/dot-claude/hooks/*.test.mjs 2>&1 | grep -E '^# (tests|pass|fail) ' || true)"
 echo "$out"
 echo "$out" | grep -q '^# fail 0$' || fail "hook tests failed"
 

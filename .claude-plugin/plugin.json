@@ -1,13 +1,13 @@
 {
   "name": "loopwright",
   "displayName": "Loopwright",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Scaffold a complete, drop-in .claude/ autonomous build harness — a PM-orchestrated Claude Code setup with a goal + persistent loop, a tailored specialist-subagent roster, deterministic safety hooks, and pre-seeded build state. Use for autonomous/agentic project setup, a self-driving build loop, or a multi-agent PM-orchestrated .claude harness — greenfield (/loopwright:new) or added to an existing repo (/loopwright:adopt, additive --merge install).",
   "author": {
     "name": "Ofek Moalem"
   },
-  "homepage": "https://github.com/R4Wraith/loopwright",
-  "repository": "https://github.com/R4Wraith/loopwright",
+  "homepage": "https://github.com/R4wraith/Loopwright-SEC",
+  "repository": "https://github.com/R4wraith/Loopwright-SEC",
   "license": "MIT",
   "keywords": ["scaffold", "autonomous-agent", "pm-loop", "harness", "skill"],
   "defaultEnabled": true
